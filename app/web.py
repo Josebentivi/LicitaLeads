@@ -41,6 +41,7 @@ from app.models import (
     CollectionWorkItem,
     Company,
     CompanyContact,
+    Contract,
     CrawlRun,
     CrawlRunStatus,
     Deadline,
@@ -53,6 +54,7 @@ from app.models import (
     LeadStatus,
     Participant,
     Payment,
+    PriceRegistry,
     Procurement,
     ProcurementEvent,
     ProcurementItem,
@@ -652,15 +654,33 @@ def _deadline_view(
         kind = "Prazo pendente de revalidação"
     elif deadline and value and deadline.calculation_method.value == "MANUAL":
         kind = "Prazo informado manualmente — conferir origem"
+    now = datetime.now(UTC)
+    zone = ZoneInfo(get_settings().timezone)
+    when = "Data-limite não identificada"
+    if deadline and value:
+        local = (value if value.tzinfo else value.replace(tzinfo=UTC)).astimezone(zone)
+        day = local.strftime("%d/%m/%Y")
+        if current and not revalidation_pending and local.date() == now.astimezone(zone).date():
+            day = "Hoje"
+        # Date-only estimates can carry an end-of-day cutoff for calculations.
+        # Show a clock time here only when a time was actually recorded as explicit.
+        when = day
+        if deadline.explicit_deadline_at:
+            clock = f"{local:%Hh%M}" if local.minute else f"{local:%Hh}"
+            if local.second:
+                clock = f"{local:%H:%M:%S}"
+            zone_label = "Brasília" if zone.key == "America/Sao_Paulo" else f"UTC{local:%:z}"
+            when = f"{day}, {clock} ({zone_label})"
     relative = deadline_indication(
         value,
         explicit=bool(deadline and deadline.explicit_deadline_at),
         current=current,
-        now=datetime.now(UTC),
-        timezone=get_settings().timezone,
+        now=now,
+        timezone=zone.key,
     )
     return SimpleNamespace(
-        when=_local_datetime(value) if value else "Data-limite não identificada",
+        when=when,
+        has_date=value is not None,
         kind=kind,
         recorded_status=_label(deadline.status, _DEADLINE_STATUS_LABELS)
         if deadline and current
@@ -749,12 +769,16 @@ async def _lead_views(db: AsyncSession, rows, *, return_to: str = "/leads"):
     return views
 
 
-def _list_context(request: Request, path: str, *, keys: set[str] | None = None) -> dict[str, Any]:
+def _list_context(
+    request: Request, path: str, *, keys: set[str] | None = None, implicit_due: bool = False
+) -> dict[str, Any]:
     params = [
         (key, value)
         for key, value in request.query_params.multi_items()
         if keys is None or key in keys
     ]
+    if implicit_due:
+        params.insert(0, ("due", "open"))
     meaningful = [
         (key, value)
         for key, value in params
@@ -847,7 +871,7 @@ def _list_context(request: Request, path: str, *, keys: set[str] | None = None) 
         )
     return {
         "list_url": path + ("?" + urlencode(params) if params else ""),
-        "active_filter_count": str(len(meaningful)),
+        "active_filter_count": len(meaningful),
         "active_filters": chips,
     }
 
@@ -1635,9 +1659,9 @@ async def dashboard(request: Request, db: AsyncSession = Depends(get_db)):
     }
     recent = (
         await db.scalars(
-            loaded_opportunities(opportunity_query(OpportunityFilters(status="actionable"))).limit(
-                10
-            )
+            loaded_opportunities(
+                opportunity_query(OpportunityFilters(status="actionable"), now=now)
+            ).limit(10)
         )
     ).all()
     leads = await _lead_views(db, recent, return_to="/leads?lead_status=actionable")
@@ -1686,6 +1710,17 @@ async def dashboard(request: Request, db: AsyncSession = Depends(get_db)):
         or 0
     )
     last_run = await latest_procurement_run(db)
+    first_use = not any(counts.values()) and not await db.scalar(
+        select(
+            or_(
+                select(CrawlRun.id).exists(),
+                select(SourceRecord.id).exists(),
+                select(Contract.id).exists(),
+                select(PriceRegistry.id).exists(),
+                select(Payment.id).exists(),
+            )
+        )
+    )
     return templates.TemplateResponse(
         request,
         "dashboard.html",
@@ -1693,8 +1728,9 @@ async def dashboard(request: Request, db: AsyncSession = Depends(get_db)):
             "metrics": counts,
             "leads": leads,
             "agenda": agenda,
+            "first_use": first_use,
             "scheduler": await scheduler_status(db, get_settings()),
-            "last_collection": _local_datetime(last_collection),
+            "last_collection": _local_datetime(last_collection) if last_collection else None,
             "pending_documents": pending_documents,
             "last_procurement_run": _crawl_view(last_run) if last_run else None,
             "document_counts": document_counters(last_run) if last_run else {},
@@ -3460,12 +3496,11 @@ async def leads_page(
             media_type="text/csv; charset=utf-8",
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
-    statement = opportunity_query(selected)
+    now = datetime.now(UTC)
+    statement = opportunity_query(selected, now=now)
     if errors:
         statement = statement.where(false())
-    total = int(
-        await db.scalar(select(func.count()).select_from(statement.order_by(None).subquery())) or 0
-    )
+    total = 0 if errors else await opportunity_count(db, selected, now=now)
     rows = (
         (
             await db.scalars(
@@ -3475,9 +3510,7 @@ async def leads_page(
         .unique()
         .all()
     )
-    context = _list_context(request, "/leads")
-    if implicit_queue:
-        context["list_url"] = "/leads?" + urlencode({"due": "open", "page": page_number})
+    context = _list_context(request, "/leads", implicit_due=implicit_queue)
     export_url = request.url.remove_query_params(["page", "page_size"]).replace(
         path="/leads/exportar.csv"
     )
@@ -3505,6 +3538,10 @@ async def leads_page(
             "export_url": export_url,
             **context,
             "filter_errors": errors,
+            "official_queue_empty": total == 0
+            and effective_due == "open"
+            and len(context["active_filters"]) == 1
+            and not errors,
             "event_options": list(_EVENT_TYPE_LABELS.items()),
             "status_options": [("actionable", "Para analisar"), *_LEAD_STATUS_LABELS.items()],
             "empty_has_data": bool(await db.scalar(select(Lead.id).where(lead_current()).limit(1))),
@@ -3536,6 +3573,22 @@ async def evidence_page(request: Request, evidence_id: UUID, db: AsyncSession = 
     )
     if evidence is None:
         raise HTTPException(404, "Evidência não encontrada")
+    review_url = None
+    origin = request.query_params.get("from_lead")
+    if origin:
+        try:
+            origin_id = UUID(origin)
+        except ValueError:
+            origin_id = None
+        if origin_id is not None:
+            linked_lead = await db.scalar(
+                select(Lead.id)
+                .join(Lead.triggering_event)
+                .where(Lead.id == origin_id, ProcurementEvent.evidence_id == evidence.id)
+            )
+            if linked_lead is not None:
+                queue = safe_list_url(request.query_params.get("return_to"))
+                review_url = f"/leads/{linked_lead}?{urlencode({'return_to': queue})}#revisao"
     current = (
         await db.scalar(
             select(Evidence.id).where(Evidence.id == evidence_id, evidence_current(Evidence.id))
@@ -3554,6 +3607,7 @@ async def evidence_page(request: Request, evidence_id: UUID, db: AsyncSession = 
             "evidence": evidence,
             "title": document.title if document else "Registro oficial",
             "document_url": document_url,
+            "review_url": review_url,
             "official_url": _public_link(evidence.source_url)
             or _public_link(document.original_url if document else None),
             "collected_at": _local_datetime(evidence.collected_at),
@@ -3576,7 +3630,9 @@ async def _render_lead_page(
         .where(Lead.id == lead_id)
         .options(
             selectinload(Lead.company).selectinload(Company.contacts),
-            selectinload(Lead.triggering_event).selectinload(ProcurementEvent.evidence),
+            selectinload(Lead.triggering_event)
+            .selectinload(ProcurementEvent.evidence)
+            .selectinload(Evidence.document),
             selectinload(Lead.deadline),
             selectinload(Lead.outreach_drafts),
             selectinload(Lead.reviews),

@@ -312,6 +312,19 @@ document.addEventListener("htmx:sendError", function (event) {
     }
   });
 
+  const queueFilters = document.querySelector("[data-queue-filters]");
+  if (queueFilters) {
+    const narrowWindow = window.matchMedia("(max-width: 640px)");
+    const summary = queueFilters.querySelector(":scope > summary");
+    function updateQueueFilters() {
+      summary.hidden = !narrowWindow.matches;
+      queueFilters.open = !narrowWindow.matches || queueFilters.hasAttribute("data-has-errors")
+        || queueFilters.contains(document.activeElement);
+    }
+    updateQueueFilters();
+    narrowWindow.addEventListener("change", updateQueueFilters);
+  }
+
   document.querySelectorAll("[data-save-search]").forEach(function (link) {
     const feedback = document.querySelector("[data-saved-search]");
     const key = "licitalead:search:" + window.location.pathname;

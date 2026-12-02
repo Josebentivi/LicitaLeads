@@ -1,0 +1,41 @@
+{% macro deadline_text(deadline) %}
+  {% if deadline.has_date %}<span class="queue-deadline-when">{{ deadline.when }}</span>{% endif %}
+  <span class="queue-deadline-kind">{{ deadline.kind }}</span>
+  {% if deadline.status in ('Data-limite ultrapassada', 'Data estimada ultrapassada') %}
+    <span class="queue-deadline-elapsed">{{ deadline.status }}</span>
+  {% endif %}
+{% endmacro %}
+
+{% macro opportunity_table(rows) %}
+<table class="opportunity-table" role="table" aria-label="Oportunidades">
+  <thead role="rowgroup"><tr role="row">
+    <th scope="col" role="columnheader">Empresa</th>
+    <th scope="col" role="columnheader">Fato documentado</th>
+    <th scope="col" role="columnheader">Prazo</th>
+    <th scope="col" role="columnheader">Ação</th>
+  </tr></thead>
+  <tbody role="rowgroup">
+    {% for lead in rows %}
+    <tr role="row">
+      <td class="queue-company" role="cell">
+        <a href="{{ lead.href }}">{{ lead.company_name or 'Empresa não confirmada' }}</a>
+        {% if lead.cnpj %}<small>{{ lead.cnpj_label }}</small>{% endif %}
+        <small>{{ lead.lead_status }} · Prioridade {{ lead.score }}/100</small>
+        <small>Adicionado em {{ lead.created_at }}</small>
+        {% if lead.historical %}<small>Histórica ou invalidada</small>{% endif %}
+      </td>
+      <td class="queue-event" role="cell">
+        {{ lead.event_type }}
+        {% if lead.event_scope %}<small>{{ lead.event_scope }}</small>{% endif %}
+        {% if lead.reason %}<small>{{ lead.reason|truncate(240, end='…') }}</small>{% endif %}
+      </td>
+      <td class="queue-deadline" role="cell">{{ deadline_text(lead.deadline) }}</td>
+      <td class="queue-action" role="cell">
+        {% set action = 'Consultar histórico' if lead.historical else 'Analisar' %}
+        <a href="{{ lead.href }}" aria-label="{{ action }} · {{ lead.company_name or 'Empresa não confirmada' }}">{{ action }} <span aria-hidden="true">→</span></a>
+      </td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endmacro %}

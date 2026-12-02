@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
 
 import pytest
 from bs4 import BeautifulSoup
@@ -103,6 +104,35 @@ async def test_relative_deadline_display_does_not_reuse_a_stale_open_status(api_
         assert (await session.get_one(Deadline, lead.deadline_id)).status.value == "OPEN"
 
 
+async def test_today_uses_local_time_and_estimates_do_not_publish_a_clock_time(
+    api_client, database
+):
+    from app.config import get_settings
+
+    ids = await _full_graph(database)
+    local = datetime.now(ZoneInfo(get_settings().timezone)).replace(hour=16, minute=0, second=0)
+    async with database.sessions() as session, session.begin():
+        lead = await session.get_one(Lead, ids.lead)
+        deadline = await session.get_one(Deadline, lead.deadline_id)
+        deadline.explicit_deadline_at = local
+    page = await api_client.get("/leads?due=")
+    deadline_cell = BeautifulSoup(page.text, "html.parser").select_one(".queue-deadline")
+    assert "Hoje, 16h (Brasília)" in deadline_cell.get_text()
+    assert "Prazo expresso na fonte" in deadline_cell.get_text()
+
+    async with database.sessions() as session, session.begin():
+        deadline = await session.get_one(Deadline, lead.deadline_id)
+        deadline.explicit_deadline_at = None
+        deadline.estimated_deadline_at = local.replace(hour=23, minute=59, second=59)
+        deadline.calculation_method = DeadlineCalculationMethod.LEGAL_ESTIMATE
+    detail = await api_client.get(f"/leads/{ids.lead}")
+    section = BeautifulSoup(detail.text, "html.parser").select_one(
+        "[aria-labelledby=deadline-title]"
+    )
+    assert section.select_one("strong").get_text() == "Hoje"
+    assert "Prazo estimado" in section.get_text()
+
+
 async def test_dashboard_cards_link_to_identically_filtered_queues(api_client, database):
     ids = await _full_graph(database)
     async with database.sessions() as session, session.begin():
@@ -119,8 +149,9 @@ async def test_dashboard_cards_link_to_identically_filtered_queues(api_client, d
         listing = await api_client.get(card["href"])
         assert listing.status_code == 200
         count = int(card.select_one("strong").text)
-        assert f"{count} oportunidade(s) encontrada(s)" in listing.text
-    assert "Última consulta bem-sucedida" in page.text
+        count_label = "oportunidade encontrada" if count == 1 else "oportunidades encontradas"
+        assert f"{count} {count_label}" in listing.text
+    assert "Nenhuma consulta bem-sucedida registrada" in page.text
     assert "atualizar-dados" in page.text
 
 
@@ -291,7 +322,38 @@ async def test_search_and_review_continue_keep_the_same_queue(api_client, databa
         assert await session.scalar(select(func.count(LeadReview.id))) == 1
     for query in ["Empresa", "00.000.000/0001-91", "14"]:
         assert "Empresa Exemplo Ltda." in (await api_client.get("/leads", params={"q": query})).text
-    assert "Nenhum lead encontrado" in (await api_client.get("/leads?q=%25")).text
+    assert (
+        "Nenhuma oportunidade corresponde aos filtros"
+        in (await api_client.get("/leads?q=%25")).text
+    )
+
+
+async def test_clearing_filters_leaves_official_queue_and_resets_context(api_client, database):
+    ids = await _full_graph(database)
+    for url in ("/leads", "/leads?due=open"):
+        page = BeautifulSoup((await api_client.get(url)).text, "html.parser")
+        assert "Nenhuma diligência ou recurso com prazo oficial aberto" in page.get_text()
+        assert page.select_one("select[name=due] option[selected]")["value"] == "open"
+        assert len(page.select("select[name=due]")) == 1
+        assert page.select_one("nav[aria-label='Filtros aplicados'] a")["href"] == "/leads?due="
+
+    filtered_url = f"/leads?q=ausente&due=open&lead_status=new&min_score=50&run={ids.run}&page=2"
+    page = BeautifulSoup((await api_client.get(filtered_url)).text, "html.parser")
+    assert "Nenhuma oportunidade corresponde aos filtros" in page.get_text()
+    clear = page.find("a", string="Limpar filtros")
+    assert clear["href"] == "/leads?due="
+    cleared = BeautifulSoup((await api_client.get(clear["href"])).text, "html.parser")
+    assert "Empresa Exemplo Ltda." in cleared.select_one("tbody").get_text()
+    assert not cleared.select("nav[aria-label='Filtros aplicados'] a")
+
+
+async def test_collection_prominence_depends_on_first_use(api_client, database):
+    first = BeautifulSoup((await api_client.get("/dashboard")).text, "html.parser")
+    assert "secondary" not in first.select_one("#complete-collection-form button")["class"]
+    await _full_graph(database)
+    populated = BeautifulSoup((await api_client.get("/dashboard")).text, "html.parser")
+    assert "secondary" in populated.select_one("#complete-collection-form button")["class"]
+    assert any("Analisar oportunidade" in a.get_text() for a in populated.select("main a"))
 
 
 async def test_invalid_review_preserves_values_and_blocks_historical_actions(api_client, database):
@@ -337,7 +399,7 @@ async def test_review_navigation_never_redirects_outside_the_queue(api_client, d
 async def test_collection_result_scope_uses_provenance_not_timestamps(api_client, database):
     ids = await _full_graph(database)
     before = await api_client.get("/leads", params={"run": str(ids.run)})
-    assert "0 oportunidade(s) encontrada(s)" in before.text
+    assert "0 oportunidades encontradas" in before.text
     async with database.sessions() as session, session.begin():
         record = SourceRecord(
             crawl_run_id=ids.run,
@@ -354,7 +416,7 @@ async def test_collection_result_scope_uses_provenance_not_timestamps(api_client
         )
         source.source_record_id = record.id
     after = await api_client.get("/leads", params={"run": str(ids.run)})
-    assert "1 oportunidade(s) encontrada(s)" in after.text
+    assert "1 oportunidade encontrada" in after.text
     assert "Podem incluir oportunidades anteriores" in after.text
     procurements = await api_client.get("/procurements", params={"run": str(ids.run)})
     assert str(ids.procurement) in procurements.text
@@ -366,7 +428,7 @@ async def test_document_retry_results_and_historical_labels(api_client, database
         run = await session.get_one(CrawlRun, ids.run)
         run.cursor = {"sources": {"documents": {"document_ids": [str(ids.document)]}}}
     scoped = await api_client.get("/leads", params={"run": str(ids.run)})
-    assert "1 oportunidade(s) encontrada(s)" in scoped.text
+    assert "1 oportunidade encontrada" in scoped.text
     async with database.sessions() as session, session.begin():
         session.add(
             FactVerification(
@@ -380,7 +442,7 @@ async def test_document_retry_results_and_historical_labels(api_client, database
     history = await api_client.get("/leads?include_history=true")
     assert "Histórica ou invalidada" in history.text
     assert "Consultar histórico" in history.text
-    assert "0 oportunidade(s) encontrada(s)" in (await api_client.get("/leads")).text
+    assert "0 oportunidades encontradas" in (await api_client.get("/leads")).text
 
 
 async def test_collection_validation_keeps_fields_on_the_correction_form(api_client):

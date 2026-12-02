@@ -371,7 +371,8 @@ async def test_lead_filters_review_patch_and_idempotent_outreach(
         "/leads", params={"created_from": (local_day + timedelta(days=1)).isoformat()}
     )
     assert filtered.status_code == 200 and "Empresa Exemplo Ltda." in filtered.text
-    assert excluded.status_code == 200 and "Nenhum lead encontrado." in excluded.text
+    assert excluded.status_code == 200
+    assert "Nenhuma oportunidade corresponde aos filtros selecionados." in excluded.text
 
     lead_page = await api_client.get(f"/leads/{ids.lead}")
     assert "Revisão: Ajustes solicitados" in lead_page.text

@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}LicitaLead Monitor{% endblock %}</title>
   <link rel="stylesheet" href="{{ url_for('static', path='app.css') }}">
+  {% block styles %}{% endblock %}
   <script src="{{ url_for('static', path='htmx.min.js') }}" defer></script>
   <script src="{{ url_for('static', path='app.js') }}" defer></script>
 </head>
@@ -30,7 +31,7 @@
         <div class="topbar-actions">
           <a class="topbar-opportunities" href="/leads"{% if request.url.path == '/leads' %} aria-current="page"{% endif %}>Oportunidades</a>
           <form id="complete-collection-form" method="post" action="/crawls/collect" data-submit-once>
-            <button type="submit" data-busy-label="Iniciando…">
+            <button type="submit" class="button{% if not first_use and request.url.path not in ['/crawls', '/crawls/collect'] %} secondary{% endif %}" data-busy-label="Iniciando…">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
               Coletar dados
             </button>

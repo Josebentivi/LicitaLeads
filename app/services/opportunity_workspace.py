@@ -333,6 +333,15 @@ def _lead_deadline_at():
     )
 
 
+def _open_response_for_lead(now: datetime):
+    return and_(
+        Deadline.company_id == Lead.company_id,
+        Deadline.event_id == Lead.triggering_event_id,
+        Deadline.procurement_id == Lead.procurement_id,
+        _open_official_response_deadline(now),
+    )
+
+
 def safe_list_url(value: str | None, *, path: str = "/leads") -> str:
     """Accept only a local list URL, never a client-supplied redirect destination."""
     if not value or len(value) > 4000 or any(ord(c) < 32 for c in value) or "\\" in value:
@@ -414,8 +423,7 @@ class OpportunityFilters:
         )
 
 
-def opportunity_query(filters: OpportunityFilters, *, now: datetime | None = None):
-    """Keep cards, lists and next-item navigation on the very same predicates."""
+def _filtered_opportunities(filters: OpportunityFilters, now: datetime):
     statement = select(Lead)
     if not filters.include_history or filters.due == "open":
         statement = statement.where(lead_current())
@@ -470,31 +478,22 @@ def opportunity_query(filters: OpportunityFilters, *, now: datetime | None = Non
             Lead.created_at <= datetime.combine(filters.created_to, time.max, tz).astimezone(UTC)
         )
     if filters.due == "open":
-        moment = now or datetime.now(UTC)
         statement = statement.where(
             Lead.lead_status.not_in((LeadStatus.REJECTED, LeadStatus.ARCHIVED)),
-            Lead.deadline.has(
-                and_(
-                    Deadline.company_id == Lead.company_id,
-                    Deadline.event_id == Lead.triggering_event_id,
-                    Deadline.procurement_id == Lead.procurement_id,
-                    _open_official_response_deadline(moment),
-                )
-            ),
-        ).order_by(_lead_deadline_at())
+            Lead.deadline.has(_open_response_for_lead(now)),
+        )
     elif filters.due:
-        moment = now or datetime.now(UTC)
-        end = moment + timedelta(hours=72)
+        end = now + timedelta(hours=72)
         if filters.due == "today":
-            end = datetime.combine(moment.astimezone(tz).date(), time.max, tz).astimezone(UTC)
+            end = datetime.combine(now.astimezone(tz).date(), time.max, tz).astimezone(UTC)
         elif filters.due == "24h":
-            end = moment + timedelta(hours=24)
+            end = now + timedelta(hours=24)
         effective = func.coalesce(Deadline.explicit_deadline_at, Deadline.estimated_deadline_at)
         statement = statement.where(
             Lead.deadline.has(
                 and_(
-                    deadline_usable(moment),
-                    effective >= moment,
+                    deadline_usable(now),
+                    effective >= now,
                     effective <= end,
                 )
             )
@@ -505,7 +504,33 @@ def opportunity_query(filters: OpportunityFilters, *, now: datetime | None = Non
         statement = statement.where(
             Lead.procurement_id.in_(run_procurement_ids(filters.run_id, filters.document_ids))
         )
-    return statement.order_by(Lead.score.desc(), Lead.created_at.desc(), Lead.id)
+    return statement
+
+
+def _ordered_opportunities(filters: OpportunityFilters, now: datetime):
+    statement = _filtered_opportunities(filters, now)
+    windows = None
+    if filters.due == "open":
+        statement = statement.order_by(_lead_deadline_at())
+    elif filters.status == "actionable" and not filters.due:
+        official = (
+            select(Lead.id.label("lead_id"), Deadline.explicit_deadline_at.label("due"))
+            .join_from(Lead, Lead.deadline)
+            .where(_open_response_for_lead(now))
+        )
+        if filters.include_history:
+            official = official.where(lead_current())
+        windows = official.subquery("open_response_windows")
+        statement = statement.outerjoin(windows, windows.c.lead_id == Lead.id).order_by(
+            windows.c.due.asc().nulls_last()
+        )
+    return statement.order_by(Lead.score.desc(), Lead.created_at.desc(), Lead.id), windows
+
+
+def opportunity_query(filters: OpportunityFilters, *, now: datetime | None = None):
+    """Share the queue's selection and ordering across the agenda, list and export."""
+    statement, _ = _ordered_opportunities(filters, now or datetime.now(UTC))
+    return statement
 
 
 def loaded_opportunities(statement):
@@ -523,7 +548,7 @@ async def opportunity_count(
     return int(
         await session.scalar(
             select(func.count()).select_from(
-                opportunity_query(filters, now=now).order_by(None).subquery()
+                _filtered_opportunities(filters, now or datetime.now(UTC)).subquery()
             )
         )
         or 0
@@ -534,7 +559,7 @@ async def next_opportunity(
     session: AsyncSession, lead: Lead, filters: OpportunityFilters, *, for_review: bool = False
 ):
     filters = await resolve_queue_filters(session, filters)
-    statement = opportunity_query(filters)
+    statement, windows = _ordered_opportunities(filters, datetime.now(UTC))
     if for_review or (filters.due != "open" and not filters.include_history and not filters.status):
         statement = statement.where(Lead.lead_status.in_(ACTIONABLE_STATUSES), lead_current())
     after = or_(
@@ -550,6 +575,13 @@ async def next_opportunity(
             return None
         due = _lead_deadline_at()
         after = or_(due > previous_due, and_(due == previous_due, after))
+    elif windows is not None:
+        due = windows.c.due
+        previous_due = await session.scalar(select(due).where(windows.c.lead_id == lead.id))
+        if previous_due is None:
+            after = and_(due.is_(None), after)
+        else:
+            after = or_(due.is_(None), due > previous_due, and_(due == previous_due, after))
     return await session.scalar(statement.where(after).limit(1))
 
 

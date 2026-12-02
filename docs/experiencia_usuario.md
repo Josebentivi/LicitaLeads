@@ -2,15 +2,23 @@
 
 ## Agenda e fila de análise
 
-`/dashboard` abre a **Minha agenda de análise**. O cartão **Prazo aberto para
-diligência ou recurso** abre a fila inicial de Oportunidades. Ela exige prazo
-vigente comprovado em fonte oficial e ordena pelos vencimentos mais próximos.
-Use **Todas** para consultar as demais oportunidades. Os cartões Aguardando revisão,
-Prazos próximos, Novas oportunidades e Ajustes solicitados consultam o mesmo
-serviço de filtros usado em `/leads`. Cada cartão abre sua lista correspondente.
-Prazos próximos consideram datas expressas ou estimadas nas próximas 72 horas para
-oportunidades novas, pendentes de revisão ou com ajustes solicitados. A lista da
-agenda usa esses três estados e atribuições atuais. A nota ordena a fila.
+`/dashboard` abre a **Minha agenda de análise**. Use **Analisar oportunidade**
+para abrir o primeiro caso. Entre as oportunidades novas, pendentes de revisão ou
+com ajustes solicitados, a agenda apresenta primeiro as diligências e os recursos
+com prazo oficial aberto, pelo vencimento mais próximo. Os demais casos seguem
+por nota. Os empates de vencimento usam a nota e, em seguida, a criação mais
+recente e o identificador. A lista **Para analisar**, sua exportação e a revisão
+contínua seguem a mesma sequência.
+
+Os cinco atalhos da agenda abrem seus respectivos recortes. **Oportunidades**
+abre por padrão a fila de diligências e recursos com prazo oficial aberto.
+No seletor **Prazo**, escolha **Todos os prazos** para ampliar a busca e manter
+os outros filtros. **Limpar filtros** abre o acervo completo de oportunidades
+atuais desde a primeira página. Os recortes Hoje, 24 horas e 72 horas também
+consideram estimativas, identificadas na lista.
+
+Em telas estreitas, abra **Filtros da busca** para editar a seleção. A quantidade de
+resultados e os filtros aplicados continuam visíveis ao recolher os campos.
 
 Prazos oficiais armazenados com a regra anterior aparecem como pendentes de
 revalidação. A fila imediata exige a comprovação atual do marco inicial, do
@@ -20,7 +28,8 @@ documentos preservados para recuperar os casos comprováveis.
 O início também mostra a última consulta HTTP bem-sucedida às fontes e o estado
 das atualizações automáticas. Esse horário é de consulta, não uma afirmação de
 que todo o acervo está atualizado. Documentos pendentes ou que precisam de OCR
-aparecem como pendências. **Coletar dados** fica sempre no topo; em **Coletas**
+aparecem como pendências. No primeiro uso, **Coletar dados** é a ação principal.
+Com o acervo em uso, a coleta continua acessível no topo. Em **Coletas**
 é possível ajustar o escopo antes de usar a ação.
 
 ## Analisar e decidir
@@ -33,15 +42,27 @@ acessíveis. A indicação temporal é calculada para a data atual sem alterar a
 situação armazenada no último cálculo, que continua acessível. Decisões sobre
 atribuições históricas ou invalidadas são bloqueadas.
 
-**Conferir evidência** abre `/evidencias/{id}` com o trecho escapado, página
+No computador, o trecho documental fica ao lado do fato e do prazo. No celular,
+ele aparece logo abaixo deles, antes da decisão. **Conferir evidência** abre
+`/evidencias/{id}` com o trecho escapado, página
 quando registrada, data da coleta e links para documento armazenado/fonte.
-Conteúdo histórico é identificado. A API de metadados continua disponível em
+**Voltar à revisão** retorna à decisão da oportunidade que abriu essa prova,
+com a fila, a busca e a página preservadas. Conteúdo histórico é identificado.
+A API de metadados continua disponível em
 detalhes de rastreabilidade; o endpoint da API não mudou.
 
 Após revisar, há confirmação e opção **Registrar e analisar próxima**. A próxima
 oportunidade usa a mesma busca, incluindo situação, evento, prazo e recorte de
 coleta. Voltar à lista preserva filtros e página. Destinos de retorno são
 restritos às listas locais correspondentes.
+
+### Capturas com dados de teste
+
+| Tela | Computador | Celular |
+| --- | --- | --- |
+| Agenda | [1440 px](evidencias/agenda-revisao/agenda-1440.png) | [390 px](evidencias/agenda-revisao/agenda-390.png) |
+| Oportunidades | [1440 px](evidencias/agenda-revisao/oportunidades-1440.png) | [390 px](evidencias/agenda-revisao/oportunidades-390.png) |
+| Revisão | [1440 px](evidencias/agenda-revisao/ficha-1440.png) | [390 px](evidencias/agenda-revisao/ficha-390.png) |
 
 ## Buscas e preferências
 

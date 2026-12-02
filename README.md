@@ -199,7 +199,8 @@ para disco local ou use PostgreSQL.
 - Participação comprovada por documento em processo que ainda recebe propostas
   gera o evento `PARTICIPATION_DETECTED` e um lead (cobertura documental).
 - A página de Oportunidades abre na fila de diligências e recursos com prazo
-  oficial vigente. Use **Todas** para consultar as demais oportunidades.
+  oficial vigente. Escolha **Todos os prazos** para manter os demais filtros
+  ou **Limpar filtros** para ver todas as oportunidades atuais.
 - Os rótulos e filtros das telas têm ícones "i" com explicações objetivas.
 - Resultado homologado não equivale à lista de participantes.
 - Inabilitação, desclassificação e recursos normalmente dependem de documentos.

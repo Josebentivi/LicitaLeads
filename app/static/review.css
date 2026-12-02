@@ -1,0 +1,108 @@
+.review-heading {
+  align-items: start;
+  gap: 1rem;
+  margin-block: 1.35rem;
+}
+
+.review-heading h1,
+.review-columns,
+.review-citation {
+  overflow-wrap: anywhere;
+}
+
+.review-heading p {
+  margin: .4rem 0 0;
+}
+
+.review-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .75rem;
+  color: var(--muted);
+  font-size: .9rem;
+}
+
+.review-columns,
+.review-context {
+  display: grid;
+  gap: 1rem;
+  min-width: 0;
+}
+
+.review-columns {
+  align-items: start;
+}
+
+.review-columns .panel {
+  min-width: 0;
+  margin: 0;
+}
+
+.review-columns .facts {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+}
+
+.review-columns h2,
+.review-decision h2 {
+  font-size: 1.2rem;
+}
+
+.review-deadline > p {
+  margin: .45rem 0;
+}
+
+.deadline-kind,
+.citation-page {
+  color: var(--muted);
+  font-size: .9rem;
+}
+
+.review-deadline strong {
+  font-size: 1.2rem;
+}
+
+.review-citation h3 {
+  font-size: 1rem;
+  margin: 1rem 0 0;
+}
+
+.review-citation blockquote {
+  border-inline-start: 3px solid var(--brand);
+  background: var(--paper);
+  margin: 1rem 0;
+  padding: .9rem 1rem;
+  color: var(--ink);
+  font: 1.08rem/1.55 Georgia, serif;
+  white-space: pre-line;
+}
+
+.review-citation .button {
+  display: inline-flex;
+}
+
+.review-sources {
+  display: grid;
+  justify-items: start;
+  gap: .6rem;
+  margin-top: 1rem;
+  font-size: .9rem;
+}
+
+.review-decision {
+  scroll-margin-top: 5rem;
+}
+
+@media (min-width: 66rem) {
+  .review-columns {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  }
+
+  .review-decision .review-form {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .review-decision .review-form > :is(label:has(textarea), .action-row, .hint) {
+    grid-column: 1 / -1;
+  }
+}

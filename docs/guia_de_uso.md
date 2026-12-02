@@ -2,11 +2,13 @@
 
 ## Comece pela sua agenda
 
-No início, **Minha agenda de análise** oferece filas de revisão, prazos nas
-próximas 72 horas, novas oportunidades e ajustes solicitados. Abra um cartão
-para ver a lista já filtrada. Em **Oportunidades**, confira o fato, a natureza
-do prazo e a prova; registre sua decisão e, se desejar, analise a próxima.
-O retorno à lista mantém a busca e a página. Veja o
+Na **Minha agenda de análise**, abra **Analisar oportunidade**. O primeiro caso
+é a diligência ou o recurso pendente com prazo oficial que vence mais cedo.
+Quando não há prazo oficial aberto na fila de revisão, a nota define a prioridade.
+Confira o fato e o prazo junto ao trecho do documento. Depois de abrir a prova,
+use **Voltar à revisão** para registrar sua decisão. **Registrar e analisar
+próxima** continua na mesma fila. Em **Oportunidades**, **Limpar filtros**
+recupera todas as oportunidades atuais. Veja o
 [guia da experiência do analista](experiencia_usuario.md).
 
 ## Encerrar o programa

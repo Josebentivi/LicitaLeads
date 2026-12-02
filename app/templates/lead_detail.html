@@ -1,35 +1,49 @@
 {% extends "base.html" %}
 {% block title %}Oportunidade · LicitaLead Monitor{% endblock %}
+{% block styles %}<link rel="stylesheet" href="{{ url_for('static', path='review.css') }}">{% endblock %}
 {% block content %}
 <nav class="action-row" aria-label="Navegação da análise"><a href="{{ return_to }}">← Voltar à lista e aos filtros</a>{% if next_href %}<a href="{{ next_href }}">Próxima oportunidade →</a>{% endif %}</nav>
 {% if review_feedback == 'ok' %}<p class="alert success" role="status">Revisão registrada. A situação desta oportunidade foi atualizada.</p>{% elif review_feedback == 'previous' %}<p class="alert success" role="status">Revisão anterior registrada. Esta é a próxima oportunidade da sua fila.</p>{% endif %}
 {% if review_feedback == 'ok' and not next_href %}<p>Você chegou ao fim desta sequência de revisão. <a href="{{ return_to }}">Voltar aos resultados</a></p>{% endif %}
-<div class="page-heading"><div><p class="eyebrow">Prioridade {{ lead.score }}/100</p><h1>{{ lead.company_name }}</h1><p>{{ lead.cnpj_label }}{% if lead.cnpj %} · <a href="/empresas/{{ lead.cnpj }}">Visão completa da empresa</a>{% endif %}</p></div><span class="badge">{{ lead.lead_status }}</span></div>
+<header class="page-heading review-heading">
+  <div>
+    <h1>{{ lead.company_name }}</h1>
+    <p>{{ lead.cnpj_label }}{% if lead.cnpj %} · <a href="/empresas/{{ lead.cnpj }}">Visão completa da empresa</a>{% endif %}</p>
+  </div>
+  <div class="review-status"><span class="badge">{{ lead.lead_status }}</span><span>Prioridade {{ lead.score }}/100</span></div>
+</header>
 {% if integrity_notice %}<p class="alert warning" role="alert">{{ integrity_notice }}</p>{% endif %}
-<section class="panel"><h2>O que aconteceu?</h2><p class="opportunity-event">{{ lead.event_label }}</p>{% if lead.event_scope %}<p>{{ lead.event_scope }}</p>{% endif %}<p>{{ lead.reason_summary or 'Motivo requer revisão manual.' }}</p>
+<div class="review-columns">
+<div class="review-context">
+<section class="panel" aria-labelledby="event-title"><h2 id="event-title">O que aconteceu?</h2><p class="opportunity-event">{{ lead.event_label }}</p>{% if lead.event_scope %}<p>{{ lead.event_scope }}</p>{% endif %}<p>{{ lead.reason_summary or 'Motivo requer revisão manual.' }}</p>
 <dl class="facts"><div><dt>Contratação</dt><dd><a href="/procurements/{{ lead.procurement_id }}">{{ lead.process }}</a></dd></div><div><dt>Órgão</dt><dd>{{ lead.agency }}</dd></div><div><dt>Data do fato</dt><dd>{{ lead.event_at }}</dd></div></dl>
 <p><strong>Ação recomendada:</strong> {{ lead.recommended_action or 'Revisar evidências.' }}</p>
 <details><summary>Por que esta prioridade?</summary><p>A nota ajuda a ordenar a fila e não confirma, por si, a existência de uma medida jurídica cabível.</p><dl class="facts"><div><dt>Urgência</dt><dd>{{ lead.urgency_score }}</dd></div><div><dt>Força da evidência</dt><dd>{{ lead.evidence_score }}</dd></div><div><dt>Relevância jurídica</dt><dd>{{ lead.legal_relevance_score }}</dd></div><div><dt>Contatos</dt><dd>{{ lead.contact_score }}</dd></div><div><dt>Referência econômica</dt><dd>{{ lead.economic_value_score }}</dd></div><div><dt>Versão da pontuação</dt><dd>{{ lead.scoring_version }}</dd></div></dl></details></section>
-<section class="panel" aria-labelledby="deadline-title"><h2 id="deadline-title">Qual é o prazo?</h2><p class="badge">{{ deadline.kind }}</p><p><strong>{{ deadline.when }}</strong></p><p>{{ deadline.type }} · {{ deadline.status }}</p>
+<section class="panel review-deadline" aria-labelledby="deadline-title"><h2 id="deadline-title">Qual é o prazo?</h2><p class="deadline-kind">{{ deadline.kind }}</p><p><strong>{{ deadline.when }}</strong></p><p>{{ deadline.type }} · {{ deadline.status }}</p>
 {% if deadline.trigger %}<p class="hint">Data-base do cálculo: {{ deadline.trigger }}. A data-base não é a data-limite.</p>{% endif %}
 {% if deadline.explanation %}<details><summary>Origem e cálculo do prazo</summary><p>{{ deadline.explanation }}</p><p class="hint">Situação registrada no último cálculo: {{ deadline.recorded_status }}. A indicação temporal acima considera a data atual, sem alterar esse registro.</p></details>{% endif %}
 {% if deadline.requires_review %}<p class="hint">O cálculo exige conferência humana.</p>{% endif %}</section>
-<section class="panel" id="evidencias">
-  <h2>Onde está a prova?</h2>
-  {% for evidence in evidences %}<article class="evidence">
+</div>
+<section class="panel review-proof" id="evidencias" aria-labelledby="proof-title">
+  <h2 id="proof-title">Onde está a prova?</h2>
+  {% for evidence in evidences %}
+  <article class="review-citation">
+    <h3>{{ (evidence.document.title or 'Documento sem título') if evidence.document else 'Registro oficial' }}</h3>
+    <p class="citation-page">{% if evidence.page_number %}Página {{ evidence.page_number }}{% else %}Página não identificada{% endif %}</p>
     <blockquote>{{ evidence.text_excerpt }}</blockquote>
-    <a class="button secondary" href="/evidencias/{{ evidence.id }}">Conferir evidência{% if evidence.page_number %} · página {{ evidence.page_number }}{% endif %}</a>
+    <a class="button secondary" href="/evidencias/{{ evidence.id }}?{{ {'from_lead': lead.id, 'return_to': return_to}|urlencode }}">Conferir evidência</a>
   </article>{% else %}<p class="empty">Nenhuma evidência vinculada. Consulte a contratação de origem antes de concluir a análise.</p>{% endfor %}
-  <div class="action-row">
+  <div class="review-sources">
     {% if lead.official_url %}<a href="{{ lead.official_url }}" target="_blank" rel="noopener noreferrer">Abrir contratação na fonte oficial</a>{% endif %}
     {% if lead.origin_platform_url and lead.origin_platform_url != lead.official_url %}<a href="{{ lead.origin_platform_url }}" target="_blank" rel="noopener noreferrer">Abrir plataforma de origem</a>{% endif %}
     {% if lead.technical_url and lead.technical_url not in [lead.official_url, lead.origin_platform_url] %}<a href="{{ lead.technical_url }}" target="_blank" rel="noopener noreferrer">Consultar dados técnicos da fonte</a>{% endif %}
   </div>
 </section>
-<section class="panel" id="revisao"><h2>Qual é a sua decisão?</h2><p class="hint">Revisão humana do fato e da evidência.</p>
+</div>
+<section class="panel review-decision" id="revisao" aria-labelledby="review-title" tabindex="-1"><h2 id="review-title">Qual é a sua decisão?</h2>
 {% if review_error %}<p class="alert error" role="alert">{{ review_error }}</p>{% endif %}
 {% if not integrity_notice %}
-<form method="post" action="/leads/{{ lead.id }}/review?{{ {'return_to': return_to}|urlencode }}" class="review-form" data-submit-once>
+<form method="post" action="/leads/{{ lead.id }}/review?{{ {'return_to': return_to}|urlencode }}" class="review-form" aria-label="Revisão humana da oportunidade" data-submit-once>
   <input type="hidden" name="return_to" value="{{ return_to }}">
   <label>Decisão <select name="decision" required><option value="">Selecione</option>{% for value,label in [('approved','Aprovar'),('rejected','Rejeitar'),('needs_changes','Solicitar ajustes')] %}<option value="{{ value }}"{% if review_form.get('decision') == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
   <label>Revisor <input name="reviewer" required maxlength="255" placeholder="Seu nome" value="{{ review_form.get('reviewer', '') }}" data-reviewer-preference></label>
