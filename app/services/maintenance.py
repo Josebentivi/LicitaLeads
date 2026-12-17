@@ -11,14 +11,23 @@ from pathlib import Path
 from uuid import uuid4
 
 from sqlalchemy import delete, func, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 from app.config import Settings, get_settings
-from app.database import write_session
+from app.database import create_session_factory, is_sqlite_busy, sqlite_writer_lock, write_session
 from app.models import Base, CrawlRun, CrawlRunStatus, JobLease
-from app.repositories.crawls import MAINTENANCE_LEASE, JobLeaseRepository
+from app.repositories.crawls import MAINTENANCE_LEASE, JobLeaseRepository, MaintenanceInProgress
 from app.runtime_control import local_scheduler_log
 from app.services.scheduler_control import set_scheduler_paused
+from app.services.sqlite_compaction import (
+    COMPACTION_WARNINGS,
+    CompactionStatus,
+    compact_after_reset,
+)
+
+_LEASE_DURATION = timedelta(minutes=5)
+_HEARTBEAT_SECONDS = 30
 
 COUNT_TABLE_LABELS: dict[str, str] = {
     "llm_suggestions": "Sugestões de IA para revisão",
@@ -93,6 +102,22 @@ class MaintenanceBlocked(RuntimeError):
     """Raised when active work prevents a destructive maintenance operation."""
 
 
+class MaintenanceBusy(MaintenanceBlocked):
+    """SQLite could not admit the reset before the lock timeout."""
+
+
+async def _renew_maintenance(session: AsyncSession, owner: str, generation: int) -> None:
+    now = datetime.now(UTC)
+    if not await JobLeaseRepository(session).renew(
+        name=MAINTENANCE_LEASE,
+        owner_id=owner,
+        generation=generation,
+        now=now,
+        expires_at=now + _LEASE_DURATION,
+    ):
+        raise MaintenanceBlocked("a manutenção perdeu a propriedade da lease")
+
+
 @asynccontextmanager
 async def exclusive_maintenance(
     session_factory: async_sessionmaker[AsyncSession],
@@ -106,7 +131,7 @@ async def exclusive_maintenance(
             name=MAINTENANCE_LEASE,
             owner_id=owner,
             now=now,
-            expires_at=now + timedelta(minutes=5),
+            expires_at=now + _LEASE_DURATION,
         ):
             reason = await maintenance_blocked_reason(session)
             raise MaintenanceBlocked(reason or "outra manutenção está em andamento")
@@ -116,23 +141,13 @@ async def exclusive_maintenance(
 
     async def heartbeat() -> None:
         while True:
-            await asyncio.sleep(30)
+            await asyncio.sleep(_HEARTBEAT_SECONDS)
             async with write_session(session_factory) as session:
-                moment = datetime.now(UTC)
-                if not await JobLeaseRepository(session).renew(
-                    name=MAINTENANCE_LEASE,
-                    owner_id=owner,
-                    generation=generation,
-                    now=moment,
-                    expires_at=moment + timedelta(minutes=5),
-                ):
-                    raise MaintenanceBlocked("a manutenção perdeu a propriedade da lease")
+                await _renew_maintenance(session, owner, generation)
 
     task = asyncio.create_task(heartbeat(), name="maintenance-heartbeat")
     try:
         yield owner
-        if task.done():
-            await task
     finally:
         task.cancel()
         try:
@@ -154,7 +169,7 @@ async def exclusive_maintenance(
                 raise
 
 
-async def fence_maintenance(session: AsyncSession, owner: str) -> None:
+async def fence_maintenance(session: AsyncSession, owner: str) -> int:
     lease = await session.get(JobLease, MAINTENANCE_LEASE, populate_existing=True)
     if lease is None or not await JobLeaseRepository(session).fence(
         name=MAINTENANCE_LEASE,
@@ -163,6 +178,7 @@ async def fence_maintenance(session: AsyncSession, owner: str) -> None:
         now=datetime.now(UTC),
     ):
         raise MaintenanceBlocked("manutenção exclusiva ausente ou expirada")
+    return lease.version
 
 
 @dataclass(slots=True)
@@ -172,6 +188,8 @@ class ClearDataResult:
     counts: dict[str, int] = field(default_factory=dict)
     files_removed: int = 0
     scheduler_paused: bool = False
+    sqlite_compaction: CompactionStatus | None = None
+    warning: str | None = None
 
     @property
     def total_records(self) -> int:
@@ -204,6 +222,8 @@ async def maintenance_blocked_reason(
     leases = list(
         (await session.scalars(select(JobLease).where(JobLease.expires_at > moment))).all()
     )
+    if any(lease.name == MAINTENANCE_LEASE for lease in leases):
+        return "aguarde a liberação da trava de manutenção"
     if any(not lease.name.startswith("crawl:") for lease in leases):
         return "um job do scheduler está em andamento — tente novamente em alguns minutos"
     return None
@@ -246,30 +266,92 @@ async def clear_all_data(
     """
 
     selected = settings or get_settings()
-    await JobLeaseRepository(session).purge_stale(now=datetime.now(UTC))
-    await session.commit()
-    from app.database import create_session_factory
-
     assert session.bind is not None
     bound_engine = (
         session.bind.engine if isinstance(session.bind, AsyncConnection) else session.bind
     )
     factory = create_session_factory(bound_engine)
-    async with exclusive_maintenance(factory) as owner:
-        session.info["maintenance_owner"] = owner
-        try:
-            await fence_maintenance(session, owner)
-            return await _clear_under_maintenance(session, selected)
-        finally:
+    result = None
+    try:
+        await JobLeaseRepository(session).purge_stale(now=datetime.now(UTC))
+        await session.commit()
+        async with exclusive_maintenance(factory) as owner:
+            result = await _clear_under_maintenance(factory, owner, selected)
+    except (OperationalError, MaintenanceBlocked, MaintenanceInProgress) as exc:
+        if isinstance(exc, OperationalError) and not is_sqlite_busy(exc):
+            raise
+        if result is None:
             await session.rollback()
-            session.info.pop("maintenance_owner", None)
+            if isinstance(exc, OperationalError):
+                raise MaintenanceBusy(
+                    "O banco de dados está ocupado. A limpeza não foi concluída. "
+                    "Aguarde o fim das gravações e tente novamente."
+                ) from exc
+            if isinstance(exc, MaintenanceInProgress):
+                raise MaintenanceBlocked(str(exc)) from exc
+            raise
+        # The SQL commit and file cleanup both finished before the gate failed
+        # to close. Never tell the operator to repeat a completed deletion.
+        release_warning = (
+            "Os dados foram apagados, mas não foi possível confirmar o encerramento "
+            "da manutenção. Confira as travas em Configurações. Não repita a limpeza."
+        )
+        result.warning = " ".join(filter(None, (result.warning, release_warning)))
+    return result
 
 
-async def _clear_under_maintenance(session: AsyncSession, selected: Settings) -> ClearDataResult:
+async def _clear_under_maintenance(
+    factory: async_sessionmaker[AsyncSession], owner: str, selected: Settings
+) -> ClearDataResult:
+    # Share SQLite's writer queue with the heartbeat. Release the writer before
+    # removing files so the heartbeat can renew throughout that phase.
+    async with write_session(factory) as session:
+        session.info["maintenance_owner"] = owner
+        generation = await fence_maintenance(session, owner)
+        connection = await session.connection()
+        engine = connection.engine
+        # The session can be bound to a different database than the settings URL.
+        # In-memory SQLite returns an empty filename. Never open a fallback path.
+        database_path = None
+        if engine.dialect.name == "sqlite":
+            databases = await connection.exec_driver_sql("PRAGMA database_list")
+            filename = next(
+                (row["file"] for row in databases.mappings() if row["name"] == "main"), ""
+            )
+            if filename:
+                database_path = Path(filename)
+        await run_blocking_maintenance(lambda: set_scheduler_paused(True, settings=selected))
+        result = await _clear_rows(session, owner, generation)
 
-    result = ClearDataResult()
-    set_scheduler_paused(True, settings=selected)
-    result.scheduler_paused = True
+    def remove_files_and_log() -> int:
+        removed = _remove_stored_files(
+            [selected.document_storage_path, selected.raw_data_storage_path],
+            settings=selected,
+            bound_database=database_path,
+        )
+        _truncate_scheduler_log(
+            selected.document_storage_path.resolve().parent / "scheduler.log", database_path
+        )
+        _truncate_scheduler_log(local_scheduler_log(selected.database_url), database_path)
+        return removed
+
+    result.files_removed = await run_blocking_maintenance(remove_files_and_log)
+    if database_path is not None:
+        # VACUUM requires autocommit. Keep the heartbeat from writing or
+        # checkpointing concurrently, including while cancellation is pending.
+        async with sqlite_writer_lock(engine):
+            status = await run_blocking_maintenance(
+                lambda: compact_after_reset(database_path, owner, generation)
+            )
+        result.sqlite_compaction = status
+        result.warning = COMPACTION_WARNINGS.get(status)
+    return result
+
+
+async def _clear_rows(session: AsyncSession, owner: str, generation: int) -> ClearDataResult:
+    result = ClearDataResult(scheduler_paused=True)
+    interval = timedelta(seconds=_HEARTBEAT_SECONDS)
+    renew_at = datetime.now(UTC) + interval
     for table in reversed(Base.metadata.sorted_tables):
         count_query = select(func.count()).select_from(table)
         deletion = delete(table)
@@ -277,22 +359,15 @@ async def _clear_under_maintenance(session: AsyncSession, selected: Settings) ->
             count_query = count_query.where(table.c.name != MAINTENANCE_LEASE)
             deletion = deletion.where(table.c.name != MAINTENANCE_LEASE)
         count = int(await session.scalar(count_query) or 0)
+        if datetime.now(UTC) >= renew_at:
+            await _renew_maintenance(session, owner, generation)
+            renew_at = datetime.now(UTC) + interval
         if not count:
             continue
         result.counts[table.name] = count
         await session.execute(deletion)
-    await session.commit()
-
-    def remove_files_and_log() -> int:
-        removed = _remove_stored_files(
-            [selected.document_storage_path, selected.raw_data_storage_path],
-            settings=selected,
-        )
-        _truncate_scheduler_log(selected.document_storage_path.resolve().parent / "scheduler.log")
-        _truncate_scheduler_log(local_scheduler_log(selected.database_url))
-        return removed
-
-    result.files_removed = await run_blocking_maintenance(remove_files_and_log)
+    # Validate ownership again and publish a fresh expiry with the deletion.
+    await _renew_maintenance(session, owner, generation)
     return result
 
 
@@ -326,13 +401,17 @@ def _safe_storage_root(root: Path, settings: Settings) -> Path | None:
     return resolved
 
 
-def _remove_stored_files(roots: list[Path], *, settings: Settings) -> int:
+def _remove_stored_files(
+    roots: list[Path], *, settings: Settings, bound_database: Path | None = None
+) -> int:
     """Remove only validated storage roots, keeping .gitkeep."""
 
     removed = 0
     for root in roots:
         resolved = _safe_storage_root(root, settings)
-        if resolved is None:
+        if resolved is None or (
+            bound_database is not None and bound_database.resolve().is_relative_to(resolved)
+        ):
             continue
         for entry in resolved.iterdir():
             if entry.name == ".gitkeep":
@@ -361,10 +440,12 @@ def _remove_entry(entry: Path) -> int:
         return 0
 
 
-def _truncate_scheduler_log(path: Path) -> None:
+def _truncate_scheduler_log(path: Path, bound_database: Path | None = None) -> None:
     """Best-effort truncation; the scheduler may hold the file open."""
 
-    if not path.is_file():
-        return
     with suppress(OSError):
+        if not path.is_file() or path.is_symlink() or path.stat().st_nlink > 1:
+            return
+        if bound_database is not None and path.samefile(bound_database):
+            return
         path.write_text("", encoding="utf-8")

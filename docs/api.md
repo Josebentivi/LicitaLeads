@@ -339,11 +339,19 @@ contratação; a operação registra uma decisão humana e nunca inventa víncul
 |---|---|
 | `POST /api/maintenance/clear-data` | Apaga todos os dados coletados e arquivos baixados (ação destrutiva e irreversível) |
 
-Corpo: `confirm` (`true` obrigatório). Responde `200` com `counts` (linhas por
-tabela), `files_removed` e `scheduler_paused` (as coletas automáticas são
-pausadas para o banco não ser repovoado); `422` sem confirmação; `409` quando há
-coleta ou job do scheduler em andamento. Configuração (`.env`) e migrations são
-preservadas.
+Envie `{"confirm": true}`. A limpeza preserva a configuração (`.env`) e as
+migrations. O agendador fica pausado para evitar que o banco seja repovoado.
+
+- `200` devolve `counts` (linhas por tabela), `files_removed` e `scheduler_paused`.
+  Para SQLite em arquivo, inclui `sqlite_compaction`. O valor `completed`
+  confirma a compactação e as verificações. O valor `pending` indica que a
+  liberação de espaço pode estar incompleta. Se o valor for `unverified`,
+  mantenha as coletas pausadas até conferir a integridade do banco.
+  Se houver problemas na compactação ou no encerramento da manutenção, leia
+  o campo `warning`. A exclusão já foi confirmada. Não repita a chamada.
+- `409` indica que a exclusão foi bloqueada por trabalho ativo, pelo banco
+  ocupado ou pela perda da trava de manutenção antes da confirmação.
+- `422` indica que faltou a confirmação obrigatória.
 
 ## Páginas web (Jinja2/HTMX)
 

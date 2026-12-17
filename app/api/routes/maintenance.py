@@ -12,7 +12,7 @@ from app.services.maintenance import MaintenanceBlocked, clear_all_data
 router = APIRouter(prefix="/maintenance", tags=["maintenance"])
 
 
-@router.post("/clear-data", response_model=ClearDataResponse)
+@router.post("/clear-data", response_model=ClearDataResponse, response_model_exclude_none=True)
 async def clear_data_endpoint(
     payload: ClearDataRequest,
     db: AsyncSession = Depends(get_db),
@@ -32,4 +32,6 @@ async def clear_data_endpoint(
         counts=result.counts,
         files_removed=result.files_removed,
         scheduler_paused=result.scheduler_paused,
+        sqlite_compaction=result.sqlite_compaction,
+        warning=result.warning,
     )

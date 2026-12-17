@@ -42,6 +42,16 @@ def test_truncate_scheduler_log_ignores_missing_and_empties_file(tmp_path: Path)
     assert log.read_text(encoding="utf-8") == ""
 
 
+def test_log_cleanup_protects_bound_database_and_hardlinks(tmp_path: Path) -> None:
+    database = tmp_path / "bound.sqlite3"
+    database.write_bytes(b"protected")
+    _truncate_scheduler_log(database, database)
+    log = tmp_path / "scheduler.log"
+    log.hardlink_to(database)
+    _truncate_scheduler_log(log)
+    assert database.read_bytes() == b"protected"
+
+
 def test_remove_stored_files_refuses_repository_root(tmp_path: Path, monkeypatch) -> None:
     (tmp_path / "app").mkdir()
     (tmp_path / "pyproject.toml").write_text("", encoding="utf-8")

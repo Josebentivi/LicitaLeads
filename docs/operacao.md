@@ -189,6 +189,31 @@ A página `/settings` tem uma **Zona de risco** com as contagens atuais e o bot�
 - a API também expõe `POST /api/maintenance/clear-data` com `{"confirm": true}`
   (`422` sem confirmação, `409` bloqueado).
 
+No SQLite, a limpeza renova a trava de manutenção entre as tabelas e antes
+de confirmar a transação. Se perder a exclusividade antes da confirmação, o
+banco desfaz as exclusões e os arquivos permanecem no disco. Confira também
+se o agendador ficou pausado.
+
+### Compactação automática do SQLite
+
+Depois de confirmar a exclusão e limpar os arquivos, o LicitaLead mantém
+a trava de manutenção e compacta o banco SQLite em disco. A operação usa o
+arquivo da conexão que executou a limpeza. Bancos em memória e PostgreSQL
+ficam fora desta etapa.
+
+O LicitaLead verifica a integridade e as chaves estrangeiras antes e depois
+do [VACUUM](https://www.sqlite.org/lang_vacuum.html). Também compara a
+estrutura e a revisão do Alembic. O próprio SQLite consolida as gravações
+e reduz o diário WAL com
+[wal_checkpoint(TRUNCATE)](https://www.sqlite.org/pragma.html#pragma_wal_checkpoint).
+Nunca remova os arquivos `-wal` ou `-shm` manualmente.
+
+Se a página confirmar a exclusão com um aviso, **não repita a limpeza**.
+Confira os contadores e as travas em **Configurações**. Uma consulta aberta
+pode impedir a redução imediata do arquivo. Verifique também o espaço livre
+no disco. Se a integridade ficar sem confirmação, mantenha as coletas pausadas
+até verificar o banco.
+
 ## Subir a aplicação
 
 ```bash

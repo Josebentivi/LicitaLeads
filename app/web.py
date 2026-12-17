@@ -157,6 +157,7 @@ from app.services.ingestion.tce_ma_observations import tce_observations_for
 from app.services.maintenance import (
     COUNT_TABLE_LABELS,
     MaintenanceBlocked,
+    MaintenanceBusy,
     active_leases,
     clear_all_data,
     data_counts,
@@ -203,6 +204,7 @@ from app.services.scheduler_control import (
     scheduler_status,
     set_scheduler_paused,
 )
+from app.services.sqlite_compaction import COMPACTION_WARNINGS
 from app.services.tce_ma_review import (
     Excerpt,
     active_tce_links,
@@ -4557,6 +4559,9 @@ async def settings_page(request: Request, db: AsyncSession = Depends(get_db)):
             ),
             "scheduler_feedback": request.query_params.get("scheduler"),
             "reset_status": request.query_params.get("reset"),
+            "compaction_warning": COMPACTION_WARNINGS.get(
+                request.query_params.get("compactacao", "")
+            ),
         },
     )
 
@@ -4600,9 +4605,16 @@ async def clear_data_from_web(
     if confirmo is None:
         return RedirectResponse("/settings?reset=sem-confirmacao", status_code=303)
     try:
-        await clear_all_data(db)
+        result = await clear_all_data(db)
+    except MaintenanceBusy:
+        return RedirectResponse("/settings?reset=ocupado", status_code=303)
     except MaintenanceBlocked:
         return RedirectResponse("/settings?reset=bloqueado", status_code=303)
+    if result.warning:
+        location = "/settings?reset=aviso"
+        if result.sqlite_compaction in COMPACTION_WARNINGS:
+            location += f"&compactacao={result.sqlite_compaction}"
+        return RedirectResponse(location, status_code=303)
     return RedirectResponse("/settings?reset=ok", status_code=303)
 
 

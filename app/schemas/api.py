@@ -168,3 +168,5 @@ class ClearDataResponse(ApiModel):
     counts: dict[str, int] = Field(default_factory=dict)
     files_removed: int = 0
     scheduler_paused: bool = False
+    sqlite_compaction: Literal["completed", "pending", "unverified"] | None = None
+    warning: str | None = None

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
 from app.models import (
@@ -24,6 +28,7 @@ from app.models import (
 from app.services import maintenance, scheduler_control
 
 from .conftest import DatabaseContext
+from .test_sqlite_write_queue import short_busy_timeout
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -56,6 +61,171 @@ async def _seed(database: DatabaseContext) -> None:
             )
         )
         session.add(CrawlRun(connector="pncp", status=CrawlRunStatus.COMPLETED, filters={}))
+
+
+async def test_slow_reset_does_not_block_its_own_heartbeat(
+    api_client: httpx.AsyncClient,
+    database: DatabaseContext,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _settings(tmp_path)
+    monkeypatch.setattr(maintenance, "get_settings", lambda: settings)
+    settings.document_storage_path.mkdir(exist_ok=True)
+    document = settings.document_storage_path / "ata.pdf"
+    document.write_bytes(b"%PDF-1.4")
+    short_busy_timeout(database.engine)
+    await database.engine.dispose()
+    await _seed(database)
+
+    deleting = asyncio.Event()
+    heartbeat_due = asyncio.Event()
+    sleep = asyncio.sleep
+    execute = AsyncSession.execute
+    elapsed = timedelta()
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + elapsed
+
+    async def wake_during_delete(delay, *args, **kwargs):
+        if delay == maintenance._HEARTBEAT_SECONDS and not heartbeat_due.is_set():
+            await deleting.wait()
+            heartbeat_due.set()
+            return
+        return await sleep(delay, *args, **kwargs)
+
+    async def slow_delete(session, statement, *args, **kwargs):
+        nonlocal elapsed
+        result = await execute(session, statement, *args, **kwargs)
+        if not getattr(statement, "is_delete", False) or statement.table.name == "job_leases":
+            return result
+        # Three tables together take longer than the original five-minute lease.
+        elapsed += timedelta(minutes=2)
+        if statement.table.name == "documents":
+            deleting.set()
+            await asyncio.wait_for(heartbeat_due.wait(), timeout=5)
+            # Longer than three busy timeouts plus both writer admission retries.
+            await sleep(0.6)
+        return result
+
+    monkeypatch.setattr(maintenance, "datetime", Clock)
+    monkeypatch.setattr(maintenance.asyncio, "sleep", wake_during_delete)
+    monkeypatch.setattr(AsyncSession, "execute", slow_delete)
+    response = await api_client.post("/settings/clear-data", data={"confirmo": "on"})
+
+    assert heartbeat_due.is_set()
+    assert elapsed > maintenance._LEASE_DURATION
+    assert response.status_code == 303
+    assert response.headers["location"] == "/settings?reset=ok"
+    assert not document.exists()
+    assert scheduler_control.scheduler_paused(settings)
+    async with database.sessions() as session:
+        for model in (Document, Procurement, CrawlRun, JobLease):
+            assert await session.scalar(select(func.count()).select_from(model)) == 0
+
+
+async def test_locked_reset_preserves_rows_and_files_and_explains_conflict(
+    api_client: httpx.AsyncClient,
+    database: DatabaseContext,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _settings(tmp_path)
+    monkeypatch.setattr(maintenance, "get_settings", lambda: settings)
+    settings.raw_data_storage_path.mkdir(exist_ok=True)
+    payload = settings.raw_data_storage_path / "payload.json"
+    payload.write_text("{}", encoding="utf-8")
+    short_busy_timeout(database.engine)
+    await database.engine.dispose()
+    await _seed(database)
+
+    with closing(sqlite3.connect(database.engine.url.database)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        api = await api_client.post("/api/maintenance/clear-data", json={"confirm": True})
+        web = await api_client.post("/settings/clear-data", data={"confirmo": "on"})
+    assert api.status_code == 409
+    assert "ocupado" in api.json()["detail"]
+    assert web.status_code == 303
+    page = await api_client.get(web.headers["location"])
+    assert "banco de dados está ocupado" in page.text
+    assert payload.is_file()
+    assert not scheduler_control.scheduler_paused(settings)
+    async with database.sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(Document)) == 1
+        assert await session.scalar(select(func.count()).select_from(Procurement)) == 1
+        assert await session.scalar(select(func.count()).select_from(JobLease)) == 0
+
+
+async def test_lost_maintenance_before_commit_rolls_back_without_removing_files(
+    api_client: httpx.AsyncClient,
+    database: DatabaseContext,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _settings(tmp_path)
+    monkeypatch.setattr(maintenance, "get_settings", lambda: settings)
+    settings.raw_data_storage_path.mkdir(exist_ok=True)
+    payload = settings.raw_data_storage_path / "payload.json"
+    payload.write_text("{}", encoding="utf-8")
+    await _seed(database)
+
+    async def lose_ownership(repository, **kwargs):
+        assert await repository.session.scalar(select(func.count()).select_from(Document)) == 0
+        return False
+
+    monkeypatch.setattr(maintenance.JobLeaseRepository, "renew", lose_ownership)
+    response = await api_client.post("/api/maintenance/clear-data", json={"confirm": True})
+
+    assert response.status_code == 409
+    assert "perdeu" in response.json()["detail"]
+    assert payload.is_file()
+    async with database.sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(Document)) == 1
+        assert await session.scalar(select(func.count()).select_from(Procurement)) == 1
+        assert await session.scalar(select(func.count()).select_from(JobLease)) == 0
+
+
+@pytest.mark.parametrize("via_web", [False, True])
+async def test_busy_release_reports_completed_reset_with_warning(
+    api_client: httpx.AsyncClient,
+    database: DatabaseContext,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    via_web: bool,
+) -> None:
+    settings = _settings(tmp_path)
+    monkeypatch.setattr(maintenance, "get_settings", lambda: settings)
+    short_busy_timeout(database.engine)
+    await database.engine.dispose()
+    await _seed(database)
+    remove = maintenance._remove_stored_files
+
+    with closing(sqlite3.connect(database.engine.url.database, check_same_thread=False)) as writer:
+
+        def hold_after_commit(*args, **kwargs):
+            removed = remove(*args, **kwargs)
+            writer.execute("BEGIN IMMEDIATE")
+            return removed
+
+        monkeypatch.setattr(maintenance, "_remove_stored_files", hold_after_commit)
+        if via_web:
+            response = await api_client.post("/settings/clear-data", data={"confirmo": "on"})
+            assert response.status_code == 303
+            page = await api_client.get(response.headers["location"])
+            assert "Não repita a limpeza" in page.text
+            assert "aguarde a liberação da trava de manutenção" in page.text
+        else:
+            response = await api_client.post("/api/maintenance/clear-data", json={"confirm": True})
+            assert response.status_code == 200
+            assert "Não repita a limpeza" in response.json()["warning"]
+            assert response.json()["counts"]["documents"] == 1
+
+    async with database.sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(Document)) == 0
+        assert await session.scalar(select(func.count()).select_from(Procurement)) == 0
+        assert await session.get(JobLease, maintenance.MAINTENANCE_LEASE) is not None
 
 
 @pytest.mark.asyncio

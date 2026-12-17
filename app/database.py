@@ -130,6 +130,28 @@ _write_queues: WeakKeyDictionary[
 ] = WeakKeyDictionary()
 
 
+def is_sqlite_busy(exc: OperationalError) -> bool:
+    """Recognize SQLite contention, including extended BUSY and LOCKED codes."""
+    code = getattr(exc.orig, "sqlite_errorcode", 0) or 0
+    return code & 255 in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+
+
+def sqlite_writer_lock(bind: AsyncEngine) -> asyncio.Lock:
+    """Share admission with SQLite maintenance statements outside transactions."""
+    database = bind.url.database
+    key = (
+        os.path.normcase(str(Path(database).resolve()))
+        if database and database != ":memory:"
+        else f"memory:{id(bind)}"
+    )
+    queues = _write_queues.setdefault(asyncio.get_running_loop(), WeakValueDictionary())
+    queue = queues.get(key)
+    if queue is None:
+        queue = asyncio.Lock()
+        queues[key] = queue
+    return queue
+
+
 @asynccontextmanager
 async def write_session(
     sessions: async_sessionmaker[AsyncSession],
@@ -145,28 +167,13 @@ async def write_session(
         async with sessions() as session, session.begin():
             yield session
         return
-    database = bind.url.database
-    key = (
-        os.path.normcase(str(Path(database).resolve()))
-        if database and database != ":memory:"
-        else f"memory:{id(bind)}"
-    )
-    queues = _write_queues.setdefault(asyncio.get_running_loop(), WeakValueDictionary())
-    queue = queues.get(key)
-    if queue is None:
-        queue = asyncio.Lock()
-        queues[key] = queue
-    async with queue:
+    async with sqlite_writer_lock(bind):
         for attempt in range(3):
             async with sessions() as session:
                 try:
                     await session.execute(text("BEGIN IMMEDIATE"))
                 except OperationalError as exc:
-                    code = getattr(exc.orig, "sqlite_errorcode", 0) or 0
-                    if (
-                        code & 255 not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
-                        or attempt == 2
-                    ):
+                    if not is_sqlite_busy(exc) or attempt == 2:
                         raise
                 else:
                     try:

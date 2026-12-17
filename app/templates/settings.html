@@ -44,11 +44,18 @@
     histórico de coletas — além da lista de acompanhamento federal cadastrada
     pela plataforma e dos arquivos baixados no disco. É <strong>irreversível</strong>.
     O <code>.env</code> e a configuração técnica do sistema são preservados.
+    {% if settings.database_backend == 'sqlite' %}
+    Ao final da limpeza, o sistema compacta o arquivo do SQLite e verifica a integridade do banco.
+    {% endif %}
   </p>
   {% if reset_status == 'ok' %}
-  <p class="alert success">Dados apagados. O sistema está zerado e pronto para uma nova coleta. As coletas automáticas foram <strong>pausadas</strong> para não repovoar o banco; retome quando quiser no painel acima.</p>
+  <p class="alert success">Dados apagados. O sistema está zerado e pronto para uma nova coleta. As coletas automáticas foram <strong>pausadas</strong> para não repovoar o banco. Retome quando quiser no painel acima.</p>
   {% elif reset_status == 'sem-confirmacao' %}
   <p class="alert error">Marque a caixa de confirmação para apagar os dados.</p>
+  {% elif reset_status == 'ocupado' %}
+  <p class="alert error">O banco de dados está ocupado. A limpeza não foi concluída. Aguarde o fim das gravações e tente novamente.</p>
+  {% elif reset_status == 'aviso' %}
+  <p class="alert error">{{ compaction_warning or 'Os dados foram apagados, mas não foi possível confirmar o encerramento da manutenção. Confira as travas abaixo. Não repita a limpeza.' }}</p>
   {% elif reset_status == 'bloqueado' %}
   <p class="alert error">Não foi possível apagar: {{ block_reason or 'há trabalho em andamento' }}.</p>
   {% elif reset_status == 'livre' %}
