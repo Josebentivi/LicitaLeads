@@ -65,6 +65,7 @@ async def test_clear_data_endpoint_wipes_database_and_files(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
     settings = _settings(tmp_path)
     monkeypatch.setattr(maintenance, "get_settings", lambda: settings)
     documents_root = settings.document_storage_path
@@ -76,6 +77,12 @@ async def test_clear_data_endpoint_wipes_database_and_files(
     (raw_root / "payload.json").write_text("{}", encoding="utf-8")
     scheduler_log = tmp_path / "scheduler.log"
     scheduler_log.write_text("log antigo\n", encoding="utf-8")
+    local_log = maintenance.local_scheduler_log(settings.database_url)
+    local_log.parent.mkdir(parents=True)
+    local_log.write_text("atual", encoding="utf-8")
+    other_log = maintenance.local_scheduler_log("sqlite:///other.db")
+    other_log.parent.mkdir(parents=True)
+    other_log.write_text("outra base", encoding="utf-8")
     await _seed(database)
     async with database.sessions.begin() as session:
         session.add(PaymentTrackingTarget(cnpj="12345678000195", active=True))
@@ -94,6 +101,8 @@ async def test_clear_data_endpoint_wipes_database_and_files(
     assert (documents_root / ".gitkeep").exists()
     assert not (raw_root / "payload.json").exists()
     assert scheduler_log.read_text(encoding="utf-8") == ""
+    assert local_log.read_text(encoding="utf-8") == ""
+    assert other_log.read_text(encoding="utf-8") == "outra base"
     async with database.sessions() as session:
         assert await session.scalar(select(func.count()).select_from(Procurement)) == 0
         assert await session.scalar(select(func.count()).select_from(Document)) == 0

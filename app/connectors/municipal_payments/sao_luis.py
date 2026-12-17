@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urljoin
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -502,6 +503,7 @@ class SaoLuisCsvConnector:
         errors = 0
         out_of_period = 0
         undated = 0
+        zone = ZoneInfo(self.settings.timezone)
         for row in rows:
             normalized = {normalize_key(str(key)): value for key, value in row.items()}
             if normalized_cnpj and self._row_cnpj(normalized) != normalized_cnpj:
@@ -516,7 +518,7 @@ class SaoLuisCsvConnector:
                 continue
             if payment.payment_date is None:
                 undated += 1
-            elif payment.payment_date.year != year:
+            elif payment.payment_date.astimezone(zone).year != year:
                 out_of_period += 1
                 continue
             payments.append(payment)
@@ -592,7 +594,7 @@ class SaoLuisCsvConnector:
         agency_cnpj = normalize_cnpj(self._pick(row, "agency_cnpj"))
         if agency_cnpj and not is_valid_cnpj(agency_cnpj):
             agency_cnpj = None
-        payment_date = parse_brazilian_date(self._pick(row, "payment_date"))
+        payment_date = parse_brazilian_date(self._pick(row, "payment_date"), self.settings.timezone)
         return RawPayment(
             source=self.name,
             source_url=url,

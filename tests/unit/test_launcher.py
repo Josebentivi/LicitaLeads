@@ -11,6 +11,9 @@ from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
+from app import sqlite_integrity
 from app.runtime_control import RuntimeChannel, atomic_json
 
 LAUNCHER_PATH = Path(__file__).resolve().parents[2] / "scripts" / "launcher.py"
@@ -250,6 +253,97 @@ def test_sqlite_integrity_check_detects_corruption(tmp_path: Path) -> None:
     assert not launcher._sqlite_integrity_ok(tmp_path / "missing.db")
 
 
+@pytest.fixture
+def verified_database(tmp_path, monkeypatch):
+    """Exercise the large-file path with real SQLite and a local receipt."""
+    path = tmp_path / "example.db"
+    _make_database(path, rows=1500)
+    monkeypatch.setattr(sqlite_integrity, "INTEGRITY_CACHE_MIN_BYTES", 1)
+    monkeypatch.setattr(sqlite_integrity, "local_application_dir", lambda: tmp_path)
+    statements = []
+    connect = sqlite3.connect
+
+    def traced(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(launcher.sqlite3, "connect", traced)
+    assert launcher._repair_local_database(path) is None
+    assert statements.count("PRAGMA integrity_check") == 1
+    statements.clear()
+    return path, statements
+
+
+def test_unchanged_database_reuses_check_but_still_reads_schema(verified_database):
+    path, statements = verified_database
+    assert launcher._repair_local_database(path) is None
+    assert "PRAGMA integrity_check" not in statements
+    assert any("sqlite_schema" in sql for sql in statements)
+    assert launcher._repair_local_database(path, force_check=True) is None
+    assert statements.count("PRAGMA integrity_check") == 1
+
+
+@pytest.mark.parametrize("change", ["write", "missing", "expired", "invalid", "future", "replace"])
+def test_only_a_recent_check_of_this_file_is_reused(verified_database, change):
+    path, statements = verified_database
+    receipt = sqlite_integrity.integrity_receipt(path)
+    if change == "write":
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("UPDATE sample SET value = 'changed' WHERE rowid = 1")
+            db.commit()
+    elif change == "replace":
+        copy = path.with_suffix(".other")
+        copy.write_bytes(path.read_bytes())
+        copy.replace(path)
+    elif change == "missing":
+        receipt.unlink()
+    elif change == "invalid":
+        receipt.write_text("{", encoding="utf-8")
+    else:
+        data = json.loads(receipt.read_text(encoding="utf-8"))
+        data["checked_at"] = 0 if change == "expired" else data["checked_at"] + 3600
+        atomic_json(receipt, data)
+    assert launcher._repair_local_database(path) is None
+    assert statements.count("PRAGMA integrity_check") == 1
+
+
+def test_partial_corruption_invalidates_prior_check(verified_database):
+    path, statements = verified_database
+    timestamp = path.stat().st_mtime_ns
+    with closing(sqlite3.connect(path)) as db:
+        page_size = db.execute("PRAGMA page_size").fetchone()[0]
+    with path.open("r+b") as handle:
+        handle.seek(page_size * 2)
+        handle.write(bytes(32))
+    os.utime(path, ns=(timestamp, timestamp + 2_000_000_000))
+    assert not launcher._sqlite_integrity_ok(path, reuse_verified=True)
+    assert "PRAGMA integrity_check" in statements
+
+
+def test_uncheckpointed_changes_prevent_reuse(verified_database):
+    path, statements = verified_database
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("INSERT INTO sample VALUES ('new')")
+        writer.commit()
+        assert sqlite_integrity.database_signature(path) is None
+        assert launcher._repair_local_database(path) is None
+        assert statements.count("PRAGMA integrity_check") == 1
+
+
+def test_io_failure_does_not_quarantine_a_database(verified_database, monkeypatch):
+    path, _ = verified_database
+
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError("unavailable")
+
+    monkeypatch.setattr(launcher.sqlite3, "connect", fail)
+    with pytest.raises(launcher.LauncherError, match="preservado"):
+        launcher._repair_local_database(path)
+    assert path.is_file() and not list(path.parent.glob("*.corrupt-*"))
+
+
 def test_recover_sqlite_rebuilds_readable_data(tmp_path: Path) -> None:
     source = tmp_path / "source.db"
     _make_database(source, rows=3)
@@ -295,6 +389,8 @@ def test_database_override_quarantines_corrupt_legacy(monkeypatch, tmp_path: Pat
 def test_parse_args_defaults_and_flags() -> None:
     defaults = launcher._parse_args([])
     assert not defaults.check
+    assert not defaults.verify_db
+    assert launcher._parse_args(["--verify-db"]).verify_db
     assert not defaults.no_browser
     assert not defaults.no_scheduler
     assert defaults.dev
@@ -352,6 +448,52 @@ def test_scheduler_stop_removes_its_own_pidfile(tmp_path: Path, monkeypatch) -> 
     scheduler.stop()
 
     assert not pidfile.exists()
+
+
+def test_scheduler_needs_ready_signal_from_its_own_api(tmp_path, monkeypatch):
+    channel = RuntimeChannel(tmp_path, "current")
+    scheduler = launcher._Scheduler()
+    scheduler.pending = (tmp_path / "python", {})
+    starts = []
+    monkeypatch.setattr(scheduler, "start", lambda python, env: starts.append(python))
+    scheduler.start_if_ready(channel)
+    RuntimeChannel(tmp_path, "stale").write("startup", {"phase": "ready"})
+    scheduler.start_if_ready(channel)
+    channel.write("startup", {"phase": "failed"})
+    scheduler.start_if_ready(channel)
+    assert not starts
+    channel.write("startup", {"phase": "ready"})
+    scheduler.start_if_ready(channel)
+    scheduler.start_if_ready(channel)
+    assert starts == [tmp_path / "python"]
+
+
+@pytest.mark.parametrize("replaced", [True, False])
+def test_scheduler_pid_cleanup_rechecks_ownership_after_sharing_violation(
+    tmp_path, monkeypatch, replaced
+):
+    marker = tmp_path / "scheduler.pid"
+    marker.write_text("424242", encoding="utf-8")
+    monkeypatch.setattr(launcher, "SCHEDULER_PID", marker)
+    unlink = Path.unlink
+    busy = True
+
+    def synced_unlink(path, *args, **kwargs):
+        nonlocal busy
+        if path == marker and busy:
+            busy = False
+            if replaced:
+                marker.write_text("123456", encoding="utf-8")
+            raise PermissionError("sharing violation")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", synced_unlink)
+    scheduler = launcher._Scheduler()
+    scheduler.process = SimpleNamespace(pid=424242, poll=lambda: 0)
+    scheduler.stop()
+    assert marker.exists() is replaced
+    if replaced:
+        assert marker.read_text(encoding="utf-8") == "123456"
 
 
 def test_ocr_extra_check_runs_import_in_venv(monkeypatch, tmp_path: Path) -> None:

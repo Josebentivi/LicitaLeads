@@ -13,6 +13,7 @@ from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.api.lead_review import record_review, require_current_lead
 from app.api.serialization import model_dict
 from app.config import get_settings
 from app.dependencies import get_db
@@ -23,7 +24,6 @@ from app.models import (
     Deadline,
     DeadlineStatus,
     Lead,
-    LeadReview,
     LeadStatus,
     OutreachChannel,
     OutreachDraft,
@@ -182,18 +182,10 @@ async def review_lead(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, object]:
     lead = await _lead(lead_id, db)
-    previous = lead.lead_status.value
-    decision = ReviewDecision(payload.decision)
-    lead.lead_status = LeadStatus(decision.value)
-    review = LeadReview(
-        lead_id=lead.id,
-        decision=decision,
-        notes=payload.notes,
-        reviewer=payload.reviewer,
-        previous_status=previous,
-        reviewed_at=datetime.now(UTC),
+    await require_current_lead(db, lead)
+    review = record_review(
+        db, lead, ReviewDecision(payload.decision), notes=payload.notes, reviewer=payload.reviewer
     )
-    db.add(review)
     await db.commit()
     await db.refresh(review)
     return {"lead": model_dict(lead), "review": model_dict(review)}
@@ -206,9 +198,14 @@ async def patch_lead(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, object]:
     lead = await _lead(lead_id, db)
+    await require_current_lead(db, lead)
     changes = payload.model_dump(exclude_unset=True)
-    if "lead_status" in changes and changes["lead_status"] is not None:
-        lead.lead_status = LeadStatus(changes.pop("lead_status"))
+    status = changes.pop("lead_status", None)
+    if status is not None and status != lead.lead_status.value:
+        if status in {decision.value for decision in ReviewDecision}:
+            record_review(db, lead, ReviewDecision(status))
+        else:
+            lead.lead_status = LeadStatus(status)
     for key, value in changes.items():
         setattr(lead, key, value)
     await db.commit()

@@ -6,7 +6,8 @@ from datetime import date, datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 
 class ApiModel(BaseModel):
@@ -110,11 +111,18 @@ class LeadPatch(ApiModel):
             "needs_changes",
             "archived",
         ]
-        | None
+        | SkipJsonSchema[None]
     ) = None
     assigned_to: str | None = Field(default=None, max_length=255)
     reason_summary: str | None = Field(default=None, max_length=4000)
     recommended_action: str | None = Field(default=None, max_length=4000)
+
+    @field_validator("lead_status")
+    @classmethod
+    def _require_status_when_present(cls, value: str | None) -> str:
+        if value is None:
+            raise ValueError("O estado do lead não pode ser nulo.")
+        return value
 
 
 class OutreachRequest(ApiModel):

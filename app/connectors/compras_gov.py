@@ -8,8 +8,11 @@ from typing import Any
 import httpx
 
 from app.connectors._common import (
+    PageSequence,
     combine_discoveries,
     contains_text,
+    entity_identifier,
+    failed_query,
     failed_result,
     is_corporate_identifier,
     join_url,
@@ -119,7 +122,7 @@ class ComprasGovConnector:
     """Read-only connector for Lei 14.133 procurement modules 1, 2 and 3."""
 
     name = "compras_gov"
-    adapter_version = 2
+    adapter_version = 3
 
     PROCUREMENT_LIST_PATH = "modulo-contratacoes/1_consultarContratacoes_PNCP_14133"
     PROCUREMENT_ID_PATH = "modulo-contratacoes/1.1_consultarContratacoes_PNCP_14133_Id"
@@ -151,6 +154,8 @@ class ComprasGovConnector:
         self._http = http_client or AsyncHTTPClient(self.settings)
         self._owns_http = http_client is None
         self._arp_items: dict[str, tuple[list[str], bool]] = {}
+        self._purchase_controls: dict[str, str] = {}
+        self._purchase_ids: dict[str, str] = {}
 
     async def discover_procurements(
         self, filters: ProcurementFilters
@@ -216,7 +221,7 @@ class ComprasGovConnector:
         unclassified_rows = 0
 
         page = 1
-        collected_rows = 0
+        sequence = PageSequence("idCompra")
         observed_total_pages = 0
         async with PageWindow(
             concurrency=int(setting(self.settings, "http_max_concurrency", 4)),
@@ -284,22 +289,12 @@ class ComprasGovConnector:
 
                 fetched_pages += 1
                 try:
-                    collected_rows += len(rows)
-                    observed_total_pages = observed_pages(
-                        payload,
-                        page,
-                        row_count=len(rows),
-                        collected_rows=collected_rows,
-                        page_size=page_size,
-                    )
+                    observed_total_pages = sequence.observe(payload, page, rows, page_size)
                 except ConnectorContractError as exc:
                     errors.append(exc)
                     break
-                total_pages += observed_total_pages if page == 1 else 0
-                if page == 1:
-                    total_records += (
-                        to_int(payload.get("totalRegistros")) if isinstance(payload, dict) else None
-                    ) or len(rows)
+                total_pages = observed_total_pages
+                total_records = sequence.declared_records or sequence.collected
                 has_more = page < observed_total_pages
                 if (
                     page_budget_exhausted(
@@ -336,6 +331,16 @@ class ComprasGovConnector:
             if unclassified_rows
             else None
         )
+        if errors and isinstance(errors[0], ConnectorHTTPError):
+            failed = failed_query(
+                procurements,
+                errors[0],
+                "listar as contratações no Compras.gov.br",
+                records,
+                pagination,
+            )
+            failed.unclassified_modality_rows = unclassified_rows
+            return failed
         if procurements:
             partial = bool(errors or truncated or invalid_rows or unclassified_rows)
             return ConnectorResult(
@@ -391,6 +396,34 @@ class ComprasGovConnector:
             unclassified_modality_rows=unclassified_rows,
         )
 
+    @staticmethod
+    def _published_controls(row: dict[str, Any]) -> set[str]:
+        return {
+            str(row[key]).strip().upper()
+            for key in (
+                "numeroControlePNCP",
+                "numeroControlePncpCompra",
+                "numeroControlePNCPCompra",
+            )
+            if row.get(key) and str(row[key]).strip()
+        }
+
+    def _matches_purchase(
+        self, row: dict[str, Any], external_id: str, *, header: bool = False
+    ) -> bool:
+        """Match the requested key and any other published key known from discovery."""
+        params = self._identifier_params(external_id)
+        by_id = params["tipo"] == "idCompra"
+        purchase_id = str(row.get("idCompra") or "").strip()
+        controls = self._published_controls(row)
+        if len(controls) > 1 or (header and not (purchase_id if by_id else controls)):
+            return False
+        expected_id = params["codigo"] if by_id else self._purchase_ids.get(params["codigo"])
+        if expected_id and purchase_id and purchase_id != expected_id:
+            return False
+        control = self._purchase_controls.get(params["codigo"]) if by_id else params["codigo"]
+        return not controls or not control or controls == {control}
+
     async def fetch_procurement(
         self, external_id: str
     ) -> ConnectorResult[RawProcurementDetail | None]:
@@ -399,16 +432,25 @@ class ComprasGovConnector:
         try:
             response = await self._http.request_json("GET", endpoint, params=params)
         except _HTTP_EXCEPTIONS as exc:
-            return failed_result(None, exc)
+            return failed_query(None, exc, "consultar o detalhe da compra no Compras.gov.br")
         records = [source_record(self.name, response)]
         try:
             rows = list_payload(response.payload, "resultado")
-            if any(not self._has_procurement_identity(row) for row in rows):
-                raise ConnectorContractError("Compras detail without procurement identity")
+            if len(rows) > 1 or (
+                rows and not self._matches_purchase(rows[0], external_id, header=True)
+            ):
+                raise ConnectorContractError("Compras detail without a unique matching identity")
+            if (
+                observed_pages(response.payload, 1, row_count=len(rows), collected_rows=len(rows))
+                > 1
+            ):
+                raise ConnectorContractError("Compras detail returned multiple pages")
         except ConnectorContractError as exc:
             failure: ConnectorResult[RawProcurementDetail | None] = failed_result(None, exc)
             failure.raw_records = records
             failure.source_urls = unique_urls(records)
+            failure.detail_conflict = "identity"
+            failure.partial = True
             return failure
         if not rows:
             return ConnectorResult(
@@ -431,25 +473,21 @@ class ComprasGovConnector:
             self._identifier_params(external_id),
             operation="Compras items",
         )
-        if error is not None and not rows:
-            failure: ConnectorResult[list[RawProcurementItem]] = failed_result([], error)
-            return failure.model_copy(
-                update={
-                    "raw_records": records,
-                    "pagination": pagination,
-                    "partial": True,
-                    "source_urls": unique_urls(records),
-                }
-            )
         records_by_ref = {record.record_key: record for record in records}
         items = [
             self._map_item(row, external_id, records_by_ref[ref].endpoint).model_copy(
                 update={"source_record_ref": ref}
             )
             for row, ref in zip(rows, refs, strict=False)
-            if ref in records_by_ref and self._has_item_identity(row)
+            if ref in records_by_ref
+            and self._has_item_identity(row)
+            and self._matches_purchase(row, external_id)
         ]
         partial = error is not None or len(items) != len(rows) or pagination.truncated
+        if error is not None:
+            return failed_query(
+                items, error, "listar os itens da compra no Compras.gov.br", records, pagination
+            )
         return ConnectorResult(
             data=items,
             availability=(
@@ -481,25 +519,36 @@ class ComprasGovConnector:
             self._identifier_params(external_id),
             operation="Compras results",
         )
-        if error is not None and not rows:
-            failure: ConnectorResult[list[RawResult]] = failed_result([], error)
-            return failure.model_copy(
-                update={
-                    "raw_records": records,
-                    "pagination": pagination,
-                    "partial": True,
-                    "source_urls": unique_urls(records),
-                }
-            )
         records_by_ref = {record.record_key: record for record in records}
         results = [
             self._map_result(row, external_id, records_by_ref[ref].endpoint).model_copy(
                 update={"source_record_ref": ref}
             )
             for row, ref in zip(rows, refs, strict=False)
-            if ref in records_by_ref and self._has_result_identity(row)
+            if ref in records_by_ref
+            and self._has_result_identity(row)
+            and self._matches_purchase(row, external_id)
         ]
         partial = error is not None or len(results) != len(rows) or pagination.truncated
+        from app.services.event_detection.authority import nonaward_status, nonaward_supplier
+
+        # Preserve explicit cancellations and the source page even for non-award labels.
+        results = [
+            result
+            for result in results
+            if result.is_cancelled
+            or not (
+                nonaward_status(result.result_status) or nonaward_supplier(result.supplier_name)
+            )
+        ]
+        if error is not None:
+            return failed_query(
+                results,
+                error,
+                "listar os resultados da compra no Compras.gov.br",
+                records,
+                pagination,
+            )
         return ConnectorResult(
             data=results,
             availability=(
@@ -549,6 +598,8 @@ class ComprasGovConnector:
             source_urls=result.source_urls,
             raw_records=result.raw_records,
             pagination=result.pagination,
+            partial=result.partial,
+            http_error_status=result.http_error_status,
             diagnostic=(
                 result.diagnostic
                 or "only awarded legal entities are exposed; this is not a complete bidder list"
@@ -591,7 +642,7 @@ class ComprasGovConnector:
         fetched_pages = 0
         truncated = False
         invalid_rows = 0
-        collected_rows = 0
+        sequence = PageSequence("numeroControlePncpContrato")
         async with PageWindow(
             concurrency=int(setting(self.settings, "http_max_concurrency", 4)),
             max_pages=min(filters.max_pages or _MAX_DETAIL_PAGES, _MAX_DETAIL_PAGES),
@@ -637,20 +688,12 @@ class ComprasGovConnector:
                 )
                 fetched_pages += 1
                 try:
-                    collected_rows += len(rows)
-                    observed_total_pages = observed_pages(
-                        payload,
-                        page,
-                        row_count=len(rows),
-                        collected_rows=collected_rows,
-                        page_size=page_size,
-                    )
+                    observed_total_pages = sequence.observe(payload, page, rows, page_size)
                 except ConnectorContractError as exc:
                     errors.append(exc)
                     break
-                total_pages += observed_total_pages if page == 1 else 0
-                if page == 1:
-                    total_records += to_int(payload.get("totalRegistros")) or len(rows)
+                total_pages = observed_total_pages
+                total_records = sequence.declared_records or sequence.collected
                 has_more = page < observed_total_pages
                 if (
                     page_budget_exhausted(
@@ -680,6 +723,10 @@ class ComprasGovConnector:
             fetched_pages=fetched_pages,
             truncated=truncated,
         )
+        if errors and isinstance(errors[0], ConnectorHTTPError):
+            return failed_query(
+                contracts, errors[0], "listar os contratos no Compras.gov.br", records, pagination
+            )
         if contracts:
             return ConnectorResult(
                 data=contracts,
@@ -717,6 +764,13 @@ class ComprasGovConnector:
     async def _fetch_entity_header(
         self, external_id: str, *, registry: bool
     ) -> ConnectorResult[Any]:
+        if not external_id.strip() or ":" in external_id:
+            return ConnectorResult(
+                data=None,
+                availability=DataAvailability.NOT_PUBLISHED,
+                diagnostic="Consulta por identidade exige o controle oficial do PNCP",
+            )
+        records: list[RawSourceRecord] = []
         path = (
             "modulo-arp/1.1_consultarARP_Id"
             if registry
@@ -765,7 +819,8 @@ class ComprasGovConnector:
                 source_urls=[response.url],
             )
         except _HTTP_EXCEPTIONS as exc:
-            return failed_result(None, exc)
+            entity = "ata" if registry else "contrato"
+            return failed_query(None, exc, f"consultar {entity} no Compras.gov.br", records)
 
     async def fetch_contract(self, external_id: str) -> ConnectorResult[Any]:
         return await self._fetch_entity_header(external_id, registry=False)
@@ -777,7 +832,7 @@ class ComprasGovConnector:
         self, contract: RawContract
     ) -> ConnectorResult[list[RawContractItem]]:
         identifier = contract.pncp_control_number or contract.external_id
-        if not identifier:
+        if not identifier or ":" in identifier:
             return ConnectorResult(
                 data=[],
                 availability=DataAvailability.NOT_PUBLISHED,
@@ -789,16 +844,6 @@ class ComprasGovConnector:
             {"tipo": "numeroControlePncpContrato", "codigo": identifier},
             operation="Compras contract items",
         )
-        if error is not None and not rows:
-            failure: ConnectorResult[list[RawContractItem]] = failed_result([], error)
-            return failure.model_copy(
-                update={
-                    "raw_records": records,
-                    "pagination": pagination,
-                    "partial": True,
-                    "source_urls": unique_urls(records),
-                }
-            )
         records_by_ref = {record.record_key: record for record in records}
         items = [
             self._map_contract_item(row, contract, records_by_ref[ref].endpoint).model_copy(
@@ -808,6 +853,10 @@ class ComprasGovConnector:
             if ref in records_by_ref and self._has_contract_item_identity(row)
         ]
         partial = error is not None or len(items) != len(rows) or pagination.truncated
+        if error is not None:
+            return failed_query(
+                items, error, "listar os itens do contrato no Compras.gov.br", records, pagination
+            )
         return ConnectorResult(
             data=items,
             availability=(
@@ -839,9 +888,9 @@ class ComprasGovConnector:
         agency_cnpj = normalized_identifier(row.get("codigoOrgao"))
         year = to_int(str(row.get("dataVigenciaInicial") or "")[:4])
         contract_number = row.get("numeroContrato")
-        external_id = str(
-            control or f"{agency_cnpj}:{contract_number}:{row.get('dataVigenciaInicial')}"
-        )
+        external_id = self._contract_identifier(row)
+        if external_id is None:
+            raise ConnectorContractError("Compras contract without complete identity")
         return RawContract(
             source=self.name,
             source_updated_at=to_datetime(row.get("dataHoraAtualizacao"), self.timezone),
@@ -906,7 +955,7 @@ class ComprasGovConnector:
         truncated = False
         invalid_rows = 0
         page = 1
-        collected_rows = 0
+        sequence = PageSequence("numeroControlePncpAta")
         max_pages = min(filters.max_pages or _MAX_DETAIL_PAGES, _MAX_DETAIL_PAGES)
         limit = int(setting(self.settings, "crawl_max_records_per_source", 0))
         budget = getattr(self._http, "arp_discovery_budget", None)
@@ -961,22 +1010,12 @@ class ComprasGovConnector:
                     )
                 fetched_pages += 1
                 try:
-                    collected_rows += len(rows)
-                    observed_total_pages = observed_pages(
-                        payload,
-                        page,
-                        row_count=len(rows),
-                        collected_rows=collected_rows,
-                        page_size=page_size,
-                    )
+                    observed_total_pages = sequence.observe(payload, page, rows, page_size)
                 except ConnectorContractError as exc:
                     errors.append(exc)
                     break
-                total_pages += observed_total_pages if page == 1 else 0
-                if page == 1:
-                    total_records += (
-                        to_int(payload.get("totalRegistros")) if isinstance(payload, dict) else None
-                    ) or len(rows)
+                total_pages = observed_total_pages
+                total_records = sequence.declared_records or sequence.collected
                 has_more = page < observed_total_pages
                 if (
                     (
@@ -1006,6 +1045,10 @@ class ComprasGovConnector:
             fetched_pages=fetched_pages,
             truncated=truncated,
         )
+        if errors and isinstance(errors[0], ConnectorHTTPError):
+            return failed_query(
+                registries, errors[0], "listar as atas no Compras.gov.br", records, pagination
+            )
         if registries:
             return ConnectorResult(
                 data=registries,
@@ -1044,22 +1087,18 @@ class ComprasGovConnector:
         self, external_id: str
     ) -> ConnectorResult[list[RawPriceRegistryItem]]:
         self._arp_items.pop(external_id, None)
+        if not external_id.strip() or ":" in external_id:
+            return ConnectorResult(
+                data=[],
+                availability=DataAvailability.NOT_PUBLISHED,
+                diagnostic="Consulta aos itens de ata exige o controle oficial do PNCP",
+            )
         endpoint = join_url(self.base_url, self.ARP_ITEM_ID_PATH)
         rows, refs, records, pagination, error = await self._collect_result_pages(
             endpoint,
             {"numeroControlePncpAta": external_id},
             operation="Compras ARP items",
         )
-        if error is not None and not rows:
-            failure: ConnectorResult[list[RawPriceRegistryItem]] = failed_result([], error)
-            return failure.model_copy(
-                update={
-                    "raw_records": records,
-                    "pagination": pagination,
-                    "partial": True,
-                    "source_urls": unique_urls(records),
-                }
-            )
         records_by_ref = {record.record_key: record for record in records}
         items = [
             self._map_price_registry_item(
@@ -1073,6 +1112,10 @@ class ComprasGovConnector:
             list(dict.fromkeys(item.item_number for item in items if item.item_number)),
             not partial and all(item.item_number for item in items),
         )
+        if error is not None:
+            return failed_query(
+                items, error, "listar os itens da ata no Compras.gov.br", records, pagination
+            )
         return ConnectorResult(
             data=items,
             availability=(
@@ -1124,16 +1167,6 @@ class ComprasGovConnector:
                 availability=DataAvailability.NOT_PUBLISHED,
                 diagnostic="No published ARP items; item-dependent unit query not performed",
             )
-        if error is not None and not rows:
-            failure: ConnectorResult[list[RawPriceRegistryUnit]] = failed_result([], error)
-            return failure.model_copy(
-                update={
-                    "raw_records": records,
-                    "pagination": pagination,
-                    "partial": True,
-                    "source_urls": unique_urls(records),
-                }
-            )
         records_by_ref = {record.record_key: record for record in records}
         data = [
             self._map_arp_unit(
@@ -1146,6 +1179,10 @@ class ComprasGovConnector:
             if ref in records_by_ref and self._has_registry_row_identity(row)
         ]
         partial = error is not None or len(data) != len(rows) or pagination.truncated
+        if error is not None:
+            return failed_query(
+                data, error, "listar as unidades da ata no Compras.gov.br", records, pagination
+            )
         return ConnectorResult(
             data=data,
             availability=(
@@ -1176,16 +1213,6 @@ class ComprasGovConnector:
         rows, refs, records, pagination, error = await self._collect_result_pages(
             endpoint, params, operation="Compras ARP commitments"
         )
-        if error is not None and not rows:
-            failure: ConnectorResult[list[RawPriceRegistryCommitment]] = failed_result([], error)
-            return failure.model_copy(
-                update={
-                    "raw_records": records,
-                    "pagination": pagination,
-                    "partial": True,
-                    "source_urls": unique_urls(records),
-                }
-            )
         records_by_ref = {record.record_key: record for record in records}
         data = [
             self._map_arp_commitment(
@@ -1195,6 +1222,10 @@ class ComprasGovConnector:
             if ref in records_by_ref and self._has_registry_row_identity(row)
         ]
         partial = error is not None or len(data) != len(rows) or pagination.truncated
+        if error is not None:
+            return failed_query(
+                data, error, "listar os empenhos da ata no Compras.gov.br", records, pagination
+            )
         return ConnectorResult(
             data=data,
             availability=(
@@ -1231,16 +1262,6 @@ class ComprasGovConnector:
                 availability=DataAvailability.NOT_PUBLISHED,
                 diagnostic="No published ARP items; item-dependent adhesion query not performed",
             )
-        if error is not None and not rows:
-            failure: ConnectorResult[list[RawPriceRegistryAdhesion]] = failed_result([], error)
-            return failure.model_copy(
-                update={
-                    "raw_records": records,
-                    "pagination": pagination,
-                    "partial": True,
-                    "source_urls": unique_urls(records),
-                }
-            )
         records_by_ref = {record.record_key: record for record in records}
         data = [
             self._map_arp_adhesion(
@@ -1253,6 +1274,10 @@ class ComprasGovConnector:
             if ref in records_by_ref and bool(row.get("unidadeNaoParticipante"))
         ]
         partial = error is not None or len(data) != len(rows) or pagination.truncated
+        if error is not None:
+            return failed_query(
+                data, error, "listar as adesões da ata no Compras.gov.br", records, pagination
+            )
         return ConnectorResult(
             data=data,
             availability=(
@@ -1347,7 +1372,11 @@ class ComprasGovConnector:
 
     @staticmethod
     def _arp_lookup_params(registry: RawPriceRegistry) -> dict[str, str] | None:
-        if not registry.registry_number or not registry.uasg:
+        if (
+            not registry.registry_number
+            or not registry.uasg
+            or registry.external_id.startswith("composite:")
+        ):
             return None
         return {
             "numeroAta": str(registry.registry_number),
@@ -1495,7 +1524,11 @@ class ComprasGovConnector:
         *,
         detail: bool = False,
     ) -> RawProcurement | RawProcurementDetail:
-        external_id = row.get("idCompra") or row.get("numeroControlePNCP")
+        controls = self._published_controls(row)
+        if len(controls) > 1:
+            raise ConnectorContractError("Compras header with conflicting PNCP identities")
+        control = next(iter(controls), None)
+        external_id = row.get("idCompra") or control
         if not external_id:
             # A fallback identity must contain every canonical discriminator.
             components = (
@@ -1508,7 +1541,10 @@ class ComprasGovConnector:
             if not all(value is not None and str(value).strip() for value in components):
                 raise ConnectorContractError("Compras procurement has no complete source identity")
             external_id = "composite:" + ":".join(str(value) for value in components)
-        control = row.get("numeroControlePNCP")
+        if control and row.get("idCompra"):
+            purchase_id = str(row["idCompra"]).strip()
+            self._purchase_controls[purchase_id] = control
+            self._purchase_ids[control] = purchase_id
         modality = row.get("modalidadeNome")
         purchase_number = row.get("numeroCompra")
         model_type = RawProcurementDetail if detail else RawProcurement
@@ -1575,7 +1611,9 @@ class ComprasGovConnector:
         year = to_int(row.get("anoCompra"))
         registry_number = row.get("numeroAtaRegistroPreco")
         agency_name = row.get("nomeOrgao") or row.get("nomeUnidadeGerenciadora")
-        external_id = str(control or f"{agency_name}:{year}:{registry_number}")
+        external_id = self._registry_identifier(row)
+        if external_id is None:
+            raise ConnectorContractError("Compras registry without complete identity")
         excluded = bool(row.get("ataExcluido"))
         status = row.get("statusAta") or ("excluída" if excluded else None)
         return RawPriceRegistry(
@@ -1712,7 +1750,14 @@ class ComprasGovConnector:
         error: Exception | None = None
         total_pages: int | None = None
         total_records: int | None = None
-        seen_hashes: set[str] = set()
+        fields = {
+            "Compras items": ("numeroItemPncp",),
+            "Compras results": ("numeroItemPncp", "sequencialResultado"),
+            "Compras contract items": ("numeroItem",),
+            "Compras ARP items": ("numeroItem", "niFornecedor"),
+        }.get(operation, ())
+        sequence = PageSequence(*fields)
+        truncated = False
         page = 1
         async with PageWindow(
             concurrency=int(setting(self.settings, "http_max_concurrency", 4)),
@@ -1730,33 +1775,16 @@ class ComprasGovConnector:
                     error = exc
                     break
                 record = source_record(self.name, response)
-                if record.response_hash in seen_hashes:
-                    error = ConnectorContractError(
-                        f"{operation} repeated page {page}", url=response.url
-                    )
-                    break
-                seen_hashes.add(record.response_hash)
                 records.append(record)
                 try:
                     page_rows = list_payload(response.payload, "resultado", operation=operation)
+                    total_pages = sequence.observe(response.payload, page, page_rows, page_size)
+                    total_records = sequence.declared_records
                 except ConnectorContractError as exc:
                     error = exc
                     break
                 rows.extend(page_rows)
                 row_refs.extend(record.record_key for _ in page_rows)
-                try:
-                    total_pages = observed_pages(
-                        response.payload,
-                        page,
-                        row_count=len(page_rows),
-                        collected_rows=len(rows),
-                        page_size=page_size,
-                    )
-                    if isinstance(response.payload, dict):
-                        total_records = to_int(response.payload.get("totalRegistros"))
-                except ConnectorContractError as exc:
-                    error = exc
-                    break
                 has_more = page < total_pages
                 if not has_more:
                     break
@@ -1770,6 +1798,7 @@ class ComprasGovConnector:
                     )
                     and not window.has_pending
                 ):
+                    truncated = True
                     error = ConnectorContractError(
                         f"{operation} exceeded {_MAX_DETAIL_PAGES} pages", url=response.url
                     )
@@ -1778,6 +1807,8 @@ class ComprasGovConnector:
         records.extend(
             source_record(self.name, response) for response in window.unconsumed_responses()
         )
+        if sequence.duplicate and error is None:
+            error = ConnectorContractError(f"{operation} repeated a record identity")
         pagination = PaginationInfo(
             page=1,
             page_size=page_size,
@@ -1787,31 +1818,46 @@ class ComprasGovConnector:
                 max(total_pages - len(records), 0) if total_pages is not None else None
             ),
             fetched_pages=len(records),
-            truncated=error is not None and bool(records),
+            truncated=truncated,
         )
         return rows, row_refs, records, pagination, error
 
     @staticmethod
-    def _has_contract_identity(row: dict[str, Any]) -> bool:
-        return bool(
-            row.get("numeroControlePncpContrato")
-            or row.get("numeroContrato")
-            or row.get("codigoOrgao")
+    def _contract_identifier(row: dict[str, Any]) -> str | None:
+        return entity_identifier(
+            "contrato",
+            row.get("numeroControlePncpContrato"),
+            normalized_identifier(row.get("codigoOrgao")),
+            row.get("codigoUnidadeGestora"),
+            row.get("numeroContrato"),
+            row.get("dataVigenciaInicial"),
+            row.get("numeroControlePncpCompra"),
         )
 
     @staticmethod
-    def _has_registry_identity(row: dict[str, Any]) -> bool:
-        return bool(
-            row.get("numeroControlePncpAta")
-            or row.get("numeroAtaRegistroPreco")
-            or row.get("anoCompra")
+    def _registry_identifier(row: dict[str, Any]) -> str | None:
+        return entity_identifier(
+            "ata",
+            row.get("numeroControlePncpAta"),
+            row.get("codigoUnidadeGerenciadora"),
+            to_int(row.get("anoCompra")),
+            row.get("numeroAtaRegistroPreco"),
+            row.get("numeroControlePncpCompra"),
         )
+
+    @classmethod
+    def _has_contract_identity(cls, row: dict[str, Any]) -> bool:
+        return cls._contract_identifier(row) is not None
+
+    @classmethod
+    def _has_registry_identity(cls, row: dict[str, Any]) -> bool:
+        return cls._registry_identifier(row) is not None
 
     @staticmethod
     def _has_procurement_identity(row: dict[str, Any]) -> bool:
         return bool(
             row.get("idCompra")
-            or row.get("numeroControlePNCP")
+            or ComprasGovConnector._published_controls(row)
             or (
                 normalized_identifier(row.get("orgaoEntidadeCnpj"))
                 and row.get("unidadeOrgaoCodigoUnidade")

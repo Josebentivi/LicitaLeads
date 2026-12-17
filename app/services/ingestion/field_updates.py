@@ -96,6 +96,7 @@ DERIVED_FROM: dict[str, dict[str, tuple[str, ...]]] = {
         "contract_id": (
             "supplier_cnpj",
             "contract_control_number",
+            "procurement_control_number",
             "contract_number",
             "process_number",
             "agency_cnpj",
@@ -104,6 +105,7 @@ DERIVED_FROM: dict[str, dict[str, tuple[str, ...]]] = {
         "match_status": (
             "supplier_cnpj",
             "contract_control_number",
+            "procurement_control_number",
             "contract_number",
             "process_number",
             "agency_cnpj",

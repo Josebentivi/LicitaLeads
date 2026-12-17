@@ -15,7 +15,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -272,6 +271,20 @@ class ApplicationTestService:
         self._suite_counts: dict[str, int] | None = None
 
     async def refresh_identity(self) -> None:
+        # Only a saved report needs a freshness comparison. Test runs still
+        # compute their own independent start and end identities.
+        if self._state is not None and self._state.status == "running":
+            return
+        if not (self._state and self._state.report) and not any(
+            path.is_file()
+            for path in (
+                self.report_path,
+                self.report_path.with_name(self.report_path.stem + "-quick.json"),
+                self.report_path.with_name(self.report_path.stem + "-full.json"),
+            )
+        ):
+            self._current_identity = None
+            return
         self._current_identity = await asyncio.to_thread(code_identity, self._repo_root())
 
     def _decorate_report(self, report: TestReport) -> TestReport:
@@ -1075,13 +1088,11 @@ class ApplicationTestService:
         expression: str = "not live",
         time_limit: float | None = None,
     ) -> tuple[list[TestResult], dict[str, int] | None]:
-        context = (
-            nullcontext(str(directory))
-            if directory
-            else tempfile.TemporaryDirectory(prefix=f"licitalead-suite-{run_id[:8]}-")
-        )
-        with context as temporary:
-            temp = Path(temporary)
+        from app.testing_workspace import suite_directory
+
+        # Staged runs borrow a directory until the coverage merge is complete.
+        context = nullcontext(directory) if directory is not None else suite_directory()
+        async with context as temp:
             junit_path = temp / "junit.xml"
             environment = environment or self._pytest_environment(temp)
             await self._prepare_suite_database(environment)
@@ -1185,6 +1196,8 @@ class ApplicationTestService:
 
     def _pytest_environment(self, temp: Path) -> dict[str, str]:
         environment = os.environ.copy()
+        scratch = temp / "tmp"
+        scratch.mkdir(parents=True, exist_ok=True)
         for key in list(environment):
             if key.startswith("LICITA_CONTROL_"):
                 environment.pop(key)
@@ -1213,6 +1226,12 @@ class ApplicationTestService:
                 "ALLOWED_HOSTS": "testserver,localhost,127.0.0.1",
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "COVERAGE_FILE": str(temp / ".coverage"),
+                "TMPDIR": str(scratch),
+                "TEMP": str(scratch),
+                "TMP": str(scratch),
+                "PYTEST_DEBUG_TEMPROOT": str(scratch),
+                "MYPY_CACHE_DIR": str(temp / "mypy-cache"),
+                "RUFF_CACHE_DIR": str(temp / "ruff-cache"),
             }
         )
         environment.pop("PYTEST_ADDOPTS", None)

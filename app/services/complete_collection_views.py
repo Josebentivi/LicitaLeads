@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import or_, select
+from sqlalchemy import ColumnElement, and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
@@ -18,6 +18,7 @@ from app.models import (
     SourceRecord,
     TceMaVerifiedLink,
 )
+from app.services.ingestion.contract_plan import finished
 from app.services.scheduler_control import scheduler_status
 from app.services.tce_ma_review import IDENTITY_REVIEW, active_tce_links
 
@@ -71,13 +72,35 @@ async def attach_complete_stages(
     roots = [view for view in views if view.complete and view.complete_stages]
     if not roots:
         return
+    for root in roots:
+        root.complete_stages = [dict(stage) for stage in root.complete_stages]
     steps = [(root, step) for root in roots for step in root.complete_stages]
     child_ids = {
         identifier for _, step in steps for identifier in _identifiers(step.get("run_ids", []))
     }
-    children = {
-        run.id: run for run in await db.scalars(select(CrawlRun).where(CrawlRun.id.in_(child_ids)))
+    # Older interrupted parents only recorded the reverse association on the child.
+    legacy = {
+        str(root.id): step
+        for root, step in steps
+        if step.get("key") == "contracts" and not step.get("agencies")
     }
+    predicate: ColumnElement[bool] = CrawlRun.id.in_(child_ids)
+    if legacy:
+        predicate = or_(
+            predicate,
+            and_(
+                CrawlRun.filters["parent_run_id"].as_string().in_(list(legacy)),
+                CrawlRun.filters["mode"].as_string() == "contracts",
+            ),
+        )
+    children = {run.id: run for run in await db.scalars(select(CrawlRun).where(predicate))}
+    for child in children.values():
+        target = legacy.get(str((child.filters or {}).get("parent_run_id")))
+        if target is not None and child.filters.get("mode") == "contracts":
+            identifiers = target.get("run_ids", [])
+            if str(child.id) not in identifiers:
+                target["run_ids"] = [*identifiers, str(child.id)]
+    child_ids.update(children)
     batch_ids = {run.batch_id for run in children.values() if run.batch_id}
     batch_ids.update(
         identifier for _, step in steps for identifier in _identifiers([step.get("batch_id")])
@@ -189,6 +212,14 @@ def _stage_view(
         status = federal.status
     elif latest and original not in _ORIGINAL_ONLY:
         status = _effective_status(list(latest.values()), batches)
+    if key == "contracts":
+        step = _contract_progress(root, step, list(latest.values()), batches)
+        if (
+            original in {"failed", "cancelled", "partial"}
+            and status == "completed"
+            and (not step.get("agencies") or step.get("pending_agencies"))
+        ):
+            status = original
     reasons: list[tuple[str, str, str | None, str | None]] = []
     if step.get("reason") == "configuration":
         reasons.append(
@@ -319,4 +350,63 @@ def _stage_view(
         "latest_runs": [child.id for child in latest.values()] or step.get("run_ids", []),
         "reasons": list(dict.fromkeys(reasons)),
         "resume": resume,
+    }
+
+
+def _contract_progress(
+    root: SimpleNamespace,
+    step: dict,
+    children: list[CrawlRun],
+    batches: dict[UUID, CollectionBatch],
+) -> dict:
+    agencies = step.get("agencies", [])
+    if not agencies:
+        return step
+    done = empty = errors = consulted = 0
+    active = False
+    seconds: dict[str, float] = defaultdict(float)
+    for child in children:
+        batch = batches.get(child.batch_id) if child.batch_id else None
+        sources = (child.cursor or {}).get("sources", {})
+        if sources or child.started_at:
+            consulted += 1
+        for key, entry in sources.items():
+            if isinstance(entry, dict) and isinstance(entry.get("duration_seconds"), (float, int)):
+                seconds[key] += entry["duration_seconds"]
+        if child.status.value in {"pending", "running"}:
+            active = True
+        elif finished(child, batch):
+            done += 1
+            if not child.records_found and (
+                not child.filters.get("continuation_batch_id")
+                or (
+                    batch
+                    and batch.cursors
+                    and all(entry.get("has_records") is False for entry in batch.cursors.values())
+                )
+            ):
+                empty += 1
+        elif child.status.value in {"failed", "partial"} and not (
+            batch and batch.status == "limited"
+        ):
+            errors += 1
+
+    pending = len(agencies) - done
+    text = (
+        f"Órgãos no plano {len(agencies)} · Consultados {consulted} · Concluídos {done} · "
+        f"Sem registros {empty} · Pendentes {pending} · Com erro {errors}"
+    )
+    for source, duration in sorted(seconds.items()):
+        text += f" · {source} {duration:.2f} s"
+    return {
+        **step,
+        "contract_progress": text,
+        "pending_agencies": pending,
+        "continue_contracts": bool(
+            pending
+            and not active
+            and not root.active
+            and not step.get("resumed_by")
+            and step.get("status") in {"partial", "failed", "cancelled"}
+        ),
     }

@@ -109,6 +109,7 @@ python -m app.cli crawl-atas all --days 30
 python -m app.cli crawl-contracts pncp --days 30 --agency-cnpj 00000000000191
 python -m app.cli import-payments --cnpj 00000000000191 --year 2026
 python -m app.cli import-payments-csv pagamentos.csv --fonte "Portal Municipal"
+python -m app.cli import-payments-csv pagamentos.json --fonte "Portal Municipal"
 python -m app.cli crawl-payments-municipal --source all --year 2026
 python -m app.cli crawl-payments-municipal --source imperatriz --year 2026 --details
 python -m app.cli backfill-fields
@@ -125,6 +126,10 @@ localizador da evidência. A coluna `status_prazo` considera o instante de `emis
 estimadas têm colunas próprias. Com `--incluir-historico`, confira `validade` antes de usar
 cada linha. Na tela Oportunidades, **Exportar esta busca em CSV** inclui todas as páginas dos
 resultados dos filtros aplicados.
+
+Para importar pagamentos em JSON, use uma lista de objetos ou uma lista sob
+`payments`, `items` ou `pagamentos`. O comando aceita uma lista vazia explícita.
+Em caso de estrutura inválida, mostra o motivo e termina com código `1`.
 
 ## Scheduler
 
@@ -249,6 +254,16 @@ exige estado oficial aceito como ativo, resposta completa, identidade e hash
 inalterados e verificação do arquivo armazenado. Membros de ZIP exigem também
 o contêiner original completo e inalterado. Não há download ou reextração.
 ## Auditoria do fluxo e vínculos
+
+`python -m app.cli reconcile-data --evidence-offsets` compara cada citação ligada
+a um bloco com o texto do documento. As posições usam caracteres a partir de
+zero e fim exclusivo. O modo de diagnóstico conta registros corretos, reparáveis
+e pendentes de revisão. A opção `--apply` exige manutenção exclusiva e cria um
+backup verificado antes do reparo. Só converte posições locais comprovadas pelo
+trecho original e pelo bloco correspondente. Conserva o texto e o identificador
+da evidência, registra as posições antigas e novas e conclui em uma transação.
+Esse modo não aceita `--resume`. Confirme a URL efetiva com o inicializador
+antes de executar em uma unidade sincronizada.
 
 `python -m app.cli reconcile-data --flow-integrity` gera diagnóstico a partir de
 respostas, arquivos e extrações armazenados. Não coleta, baixa, executa OCR ou IA.

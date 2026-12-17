@@ -96,6 +96,8 @@ class CollectionCoordinator:
         self.batch_id: UUID | None = None
         self.replays: dict[str, ResponseReplay] = {}
         self.items: dict[str, UUID] = {}
+        self.saved_page_ids: dict[str, list[UUID]] = {}
+        self._paged_sources: set[str] = set()
         self.current_item_id: UUID | None = None
 
     async def start(
@@ -104,9 +106,22 @@ class CollectionCoordinator:
         async with write_session(self.sessions) as session:
             await self.fence(session)
             run = await session.get_one(CrawlRun, self.run_id)
-            batch = await session.get(CollectionBatch, batch_id) if batch_id else None
+            batch = (
+                await session.get(CollectionBatch, batch_id, with_for_update=True)
+                if batch_id
+                else None
+            )
             if batch_id and batch is None:
                 raise ValueError("lote de coleta não encontrado")
+            if (
+                batch is not None
+                and original.get("resume_automatically")
+                and (
+                    batch.status != "limited"
+                    or batch.filters.get("resume_automatically") is not True
+                )
+            ):
+                raise ValueError("o lote não permite continuação automática")
             if batch is None:
                 batch = CollectionBatch(stream_key=stream_key(original), filters=fixed, cursors={})
                 session.add(batch)
@@ -462,6 +477,8 @@ class CollectionCoordinator:
         exclude: set[UUID] | None = None,
         include_raw_records: bool = True,
     ) -> ConnectorResult[Any] | None:
+        if include_raw_records:
+            self.saved_page_ids[source] = []
         async with self.sessions() as session:
             query = (
                 select(CollectionWorkItem)
@@ -489,37 +506,52 @@ class CollectionCoordinator:
                 return None
             records = []
             data = []
-            seen = set()
+            stored_by_id: dict[UUID, SourceRecord] = {}
+            if include_raw_records:
+                page_ids = dict.fromkeys(
+                    item.source_record_id for item in work if item.source_record_id
+                )
+                for group in batched(page_ids, 500):
+                    pages = await session.scalars(
+                        select(SourceRecord).where(SourceRecord.id.in_(group))
+                    )
+                    stored_by_id.update((page.id, page) for page in pages)
             for item in work:
                 raw = _record_from_work_item(item, model)
                 data.append(raw)
                 self.items[row_identity(raw)] = item.id
-                if (
-                    include_raw_records
-                    and item.source_record_id
-                    and item.source_record_id not in seen
-                ):
-                    stored = await session.get(SourceRecord, item.source_record_id)
-                    if stored is not None:
-                        records.append(
-                            RawSourceRecord(
-                                source=stored.source,
-                                endpoint=stored.endpoint,
-                                request_parameters=stored.request_parameters,
-                                response_hash=stored.response_hash,
-                                raw_payload=stored.raw_payload,
-                                http_status=stored.http_status or 200,
-                                collected_at=stored.collected_at,
-                            )
+                stored = (
+                    stored_by_id.pop(item.source_record_id, None) if item.source_record_id else None
+                )
+                if stored is not None:
+                    self.saved_page_ids[source].append(stored.id)
+                    records.append(
+                        RawSourceRecord(
+                            source=stored.source,
+                            endpoint=stored.endpoint,
+                            request_parameters=stored.request_parameters,
+                            response_hash=stored.response_hash,
+                            raw_payload=stored.raw_payload,
+                            http_status=stored.http_status or 200,
+                            collected_at=stored.collected_at,
                         )
-                        seen.add(item.source_record_id)
+                    )
             return ConnectorResult(
                 data=data, availability=DataAvailability.AVAILABLE, raw_records=records
             )
 
     async def stage(
-        self, source: str, result: ConnectorResult[Any], mapping: dict[str, UUID]
+        self,
+        source: str,
+        result: ConnectorResult[Any],
+        mapping: dict[str, UUID],
+        *,
+        from_saved: bool = False,
     ) -> None:
+        # Replaying a saved snapshot cannot establish new coverage. A fresh
+        # response, even without pagination, must replace the prior failure.
+        if from_saved:
+            return
         default_source_id = next(iter(mapping.values())) if len(mapping) == 1 else None
         default_ref = result.raw_records[0].record_key if len(result.raw_records) == 1 else None
         prepared: dict[str, tuple[dict[str, Any], UUID | None]] = {}
@@ -542,26 +574,29 @@ class CollectionCoordinator:
         async with write_session(self.sessions) as session:
             await self.fence(session)
             batch = await session.get_one(CollectionBatch, self.batch_id)
-            # A pending snapshot replay has no pagination and must not erase a remote cursor.
-            if result.pagination is not None or source not in batch.cursors:
-                supported = not (
-                    result.pagination
-                    and result.pagination.continuation
-                    and result.pagination.continuation.get("supported") is False
-                )
-                resumable = bool(result.pagination and result.pagination.truncated and supported)
+            pagination = result.pagination
+            continuation = pagination.continuation if pagination else None
+            supported = not continuation or continuation.get("supported") is not False
+            resumable = bool(
+                pagination
+                and pagination.truncated
+                and supported
+                and result.http_error_status is None
+            )
+            # Supplemental rows in this run cannot close a paged discovery.
+            # A fresh attempt must, however, replace an older error.
+            if pagination or source not in self._paged_sources or not result.is_complete:
                 batch.cursors = {
                     **batch.cursors,
                     source: {
                         "discovery_complete": result.is_complete,
-                        "total_records": result.pagination.total_records
-                        if result.pagination
-                        else None,
+                        "has_records": bool(
+                            result.data or batch.cursors.get(source, {}).get("has_records")
+                        ),
+                        "total_records": pagination.total_records if pagination else None,
                         "resumable": resumable,
                         "failed": not result.is_complete and not resumable and supported,
-                        "continuation": result.pagination.continuation
-                        if result.pagination
-                        else None,
+                        "continuation": continuation,
                     },
                 }
             # Keep the lookup below SQLite's bind limit, without fetching saved payloads.
@@ -601,6 +636,8 @@ class CollectionCoordinator:
                 session.add_all(items)
                 await session.flush()
                 item_ids.update((item.identity, item.id) for item in items)
+        if pagination:
+            self._paged_sources.add(source)
         self.items.update((identity, item_ids[identity]) for identity in prepared)
 
     async def discovery_complete(self, source: str) -> bool:
@@ -699,6 +736,8 @@ class CollectionCoordinator:
 
     async def payment_slice(self, source: str, records: list[Any], limit: int) -> list[Any]:
         """New rows consume the budget; complete a staged commitment atomically."""
+        from sqlalchemy import update
+
         selected = records[:limit] if limit else list(records)
         remainder = records[len(selected) :]
         cut_groups = {
@@ -714,13 +753,28 @@ class CollectionCoordinator:
             and row.commitment_external_id not in cut_groups
         }
         prepared = []
+        staging = []
         for raw in selected:
-            updates: dict[str, Any] = {"collection_work_id": str(self.items[row_identity(raw)])}
+            work_id = self.items[row_identity(raw)]
             if raw.status == "detalhe_empenho" and raw.commitment_external_id in cut_groups:
-                updates.update(
-                    collection_stage=True, commitment_details_complete=False, is_current=False
-                )
-            prepared.append(raw.model_copy(update=updates))
+                staging.append(work_id)
+                continue
+            prepared.append(raw.model_copy(update={"collection_work_id": str(work_id)}))
+        if staging:
+            # Never publish even an inactive row under an existing payment identity.
+            # The original payload stays in the queue until the last installment.
+            async with write_session(self.sessions) as session:
+                await self.fence(session)
+                for ids in batched(staging, 500):
+                    await session.execute(
+                        update(CollectionWorkItem)
+                        .where(
+                            CollectionWorkItem.batch_id == self.batch_id,
+                            CollectionWorkItem.source == source,
+                            CollectionWorkItem.id.in_(ids),
+                        )
+                        .values(status="staged", attempts=CollectionWorkItem.attempts + 1)
+                    )
         if ready_groups:
             async with self.sessions() as session:
                 rows = (
@@ -790,16 +844,25 @@ class CollectionCoordinator:
         )
 
 
-async def latest_limited_batch(
+async def limited_snapshot(
     sessions: async_sessionmaker[AsyncSession], filters: dict[str, Any]
-) -> UUID | None:
+) -> CollectionBatch | None:
+    """Retain the last run as a generation token for scheduler admission."""
     async with sessions() as session:
         return await session.scalar(
-            select(CollectionBatch.id)
+            select(CollectionBatch)
             .where(
                 CollectionBatch.stream_key == stream_key(filters),
                 CollectionBatch.status == "limited",
+                CollectionBatch.filters["resume_automatically"].as_boolean().is_(True),
             )
             .order_by(CollectionBatch.created_at)
             .limit(1)
         )
+
+
+async def latest_limited_batch(
+    sessions: async_sessionmaker[AsyncSession], filters: dict[str, Any]
+) -> UUID | None:
+    batch = await limited_snapshot(sessions, filters)
+    return batch.id if batch is not None else None

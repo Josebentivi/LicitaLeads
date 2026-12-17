@@ -30,7 +30,8 @@ def entity(identifier):
 async def test_writers_across_engines_queue_before_connecting_and_wal_readers_remain_available(
     database,
 ):
-    second_engine = create_database_engine(str(database.engine.url))
+    # Serializing the URL escapes a Windows drive letter and creates a relative C%3A tree.
+    second_engine = create_database_engine(f"sqlite+aiosqlite:///{database.engine.url.database}")
     second_sessions = create_session_factory(second_engine)
     short_busy_timeout(database.engine)
     short_busy_timeout(second_engine)

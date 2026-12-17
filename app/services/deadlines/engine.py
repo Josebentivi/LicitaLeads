@@ -196,6 +196,10 @@ class DeadlineEngine:
             lines.append(f"Regra utilizada: estimativa configurada de {business_days} dias úteis.")
         else:
             lines.append("Regra utilizada: nenhuma; prazo mantido como desconhecido.")
+        if business_days is not None and request.municipality_ibge:
+            lines.append(
+                f"O calendário municipal foi consultado pelo código IBGE {request.municipality_ibge}."
+            )
         if excluded:
             descriptions = ", ".join(
                 f"{day.strftime('%d/%m')} ({reason})" for day, reason in excluded

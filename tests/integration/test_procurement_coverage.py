@@ -31,6 +31,14 @@ async def test_old_crawl_focus_keeps_one_row_on_htmx_refresh_and_reports_missing
         identifier = old.id
     recent = await api_client.get("/crawls/table")
     assert f"execucao-{identifier}" not in recent.text
+    first = BeautifulSoup(recent.text, "html.parser")
+    first_ids = {row["id"] for row in first.select("tr[id^=execucao-]")}
+    assert len(first_ids) == 25
+    assert first.select_one("a[rel=next]")["href"] == "/crawls?page=2#crawl-table"
+    second = BeautifulSoup((await api_client.get("/crawls/table?page=2")).text, "html.parser")
+    assert second.select_one("#crawl-table")["hx-get"] == "/crawls/table?page=2"
+    assert first_ids.isdisjoint(row["id"] for row in second.select("tr[id^=execucao-]"))
+    assert second.select_one("a[rel=prev]")["href"] == "/crawls?page=1#crawl-table"
     for path in ("/crawls", "/crawls/table"):
         response = await api_client.get(path, params={"run": str(identifier)})
         table = BeautifulSoup(response.text, "html.parser").select_one("#crawl-table")

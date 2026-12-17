@@ -12,8 +12,6 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from app.services.test_reports import atomic_json
-
 
 def browser_cache() -> Path:
     local = os.environ.get("LOCALAPPDATA")
@@ -102,6 +100,8 @@ def prepare_test_browser() -> dict[str, Any]:
     ready = browser_readiness()
     if ready["available"]:
         return ready
+    from app.services.test_reports import atomic_json
+
     try:
         from selenium.webdriver.common.selenium_manager import SeleniumManager
     except ImportError as exc:
@@ -143,3 +143,12 @@ def prepare_test_browser() -> dict[str, Any]:
         "Não foi possível preparar o driver. "
         + ("; ".join(errors) or "Edge/Chrome não encontrados.")
     )
+
+
+if __name__ == "__main__":
+    # The launcher runs this file directly so a prepared driver only needs the stdlib.
+    try:
+        prepared = prepare_test_browser()
+    except RuntimeError as error:
+        raise SystemExit(str(error)) from error
+    print(f"{prepared['browser']} {prepared['version']}: {prepared['detail']}")

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import httpx
@@ -21,6 +21,28 @@ from app.connectors.municipal_payments.sources import selected_municipal_sources
 from app.connectors.payment_sources import list_payment_sources
 
 SOURCE_URL = "https://transparencia.test/VersaoJson/Despesas/"
+
+
+def test_local_date_and_explicit_offset_are_not_confused() -> None:
+    assert parse_brazilian_date("01/01/2026", "America/Manaus") == datetime(
+        2026, 1, 1, 4, tzinfo=UTC
+    )
+    assert parse_brazilian_date("2026-01-01 00:00:00+01:00") == datetime(
+        2025, 12, 31, 23, tzinfo=UTC
+    )
+
+
+async def test_sao_luis_filters_by_local_year_at_midnight() -> None:
+    base = {"Fornecedor": "Empresa Exemplo", "Valor Pago": "100,00"}
+    rows = [
+        dict(base, Data="2027-01-01T02:59:59Z"),
+        dict(base, Data="2027-01-01T03:00:00Z"),
+    ]
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=rows))
+    async with httpx.AsyncClient(transport=transport) as client:
+        connector = build_municipal_connector("sao_luis", _settings(), http_client=client)
+        result = await connector.discover_payments(year=2026)
+    assert [p.payment_date for p in result.data] == [datetime(2027, 1, 1, 2, 59, 59, tzinfo=UTC)]
 
 
 @pytest.mark.parametrize("payload", [["maintenance"], [{}], {"error": "maintenance"}])

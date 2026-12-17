@@ -94,7 +94,7 @@ from app.services.identifiers import (
 )
 from app.services.ingestion.collection_batches import (
     CollectionCoordinator,
-    latest_limited_batch,
+    limited_snapshot,
     retained_response_fingerprint,
     row_identity,
 )
@@ -153,6 +153,8 @@ def _json_value(value: Any) -> Any:
 
 
 def _detail_pending(result: ConnectorResult[Any]) -> bool:
+    if result.http_error_status is not None:
+        return False
     return bool(
         (result.pagination and result.pagination.truncated)
         or "pagination totals changed" in (result.diagnostic or "")
@@ -161,7 +163,8 @@ def _detail_pending(result: ConnectorResult[Any]) -> bool:
 
 def _detail_failed(result: ConnectorResult[Any]) -> bool:
     return not _detail_pending(result) and (
-        result.availability
+        result.http_error_status is not None
+        or result.availability
         in {ConnectorAvailability.TEMPORARY_ERROR, ConnectorAvailability.ACCESS_RESTRICTED}
         or result.partial
     )
@@ -192,6 +195,9 @@ class PipelineRequest:
     document_ids: tuple[str, ...] = ()
     retry_of_run_id: str | None = None
     continuation_batch_id: UUID | None = None
+    # In-memory admission token. Never copy it into persisted filters.
+    planned_last_run_id: UUID | None = None
+    planned_batch_update: datetime | None = None
     resume_automatically: bool = False
     force_refresh: bool = False
     sync_context: dict[str, Any] | None = None
@@ -351,6 +357,23 @@ class IngestionPipeline:
                     await cleanup
             raise
 
+    @staticmethod
+    def pending_run(request: PipelineRequest, identifier: UUID | None = None) -> CrawlRun:
+        """Build a pending child so a coordinator can link it in the same transaction."""
+        return CrawlRun(
+            id=identifier or uuid4(),
+            connector=request.connector.lower(),
+            status=CrawlRunStatus.PENDING,
+            filters=request.as_json(),
+            batch_id=request.continuation_batch_id,
+            counting_version=2,
+            records_changed=0,
+            records_unchanged=0,
+            records_stale_ignored=0,
+            records_conflicted=0,
+            cursor={"progress": {"stage": "queued", "updated_at": datetime.now(UTC).isoformat()}},
+        )
+
     async def _create_run_record(
         self, request: PipelineRequest, created: list[UUID], *, identifier: UUID | None = None
     ) -> CrawlRun:
@@ -364,21 +387,31 @@ class IngestionPipeline:
             raise ValueError("document retry requires explicit document IDs")
         async with write_session(self.session_factory) as session:
             await JobLeaseRepository(session).assert_writes_allowed(now=datetime.now(UTC))
-            run = CrawlRun(
-                id=identifier or uuid4(),
-                connector=connector,
-                status=CrawlRunStatus.PENDING,
-                filters=request.as_json(),
-                batch_id=request.continuation_batch_id,
-                counting_version=2,
-                records_changed=0,
-                records_unchanged=0,
-                records_stale_ignored=0,
-                records_conflicted=0,
-                cursor={
-                    "progress": {"stage": "queued", "updated_at": datetime.now(UTC).isoformat()}
-                },
-            )
+            if request.resume_automatically and request.continuation_batch_id:
+                batch = await session.get(
+                    CollectionBatch, request.continuation_batch_id, with_for_update=True
+                )
+                if (
+                    batch is None
+                    or batch.status != "limited"
+                    or batch.filters.get("resume_automatically") is not True
+                    or batch.last_run_id != request.planned_last_run_id
+                    or batch.updated_at != request.planned_batch_update
+                    or batch.filters.get("connector") != connector
+                    or batch.filters.get("mode") != request.mode
+                    or batch.filters.get("uf") != request.uf.upper()
+                ):
+                    raise PipelineBusy("O lote mudou após o planejamento da coleta automática.")
+                if await session.scalar(
+                    select(CrawlRun.id)
+                    .where(
+                        CrawlRun.batch_id == batch.id,
+                        CrawlRun.status.in_((CrawlRunStatus.PENDING, CrawlRunStatus.RUNNING)),
+                    )
+                    .limit(1)
+                ):
+                    raise PipelineBusy("Já existe uma continuação deste lote em andamento.")
+            run = self.pending_run(request, identifier)
             session.add(run)
             await session.flush()
             run_id = run.id
@@ -401,9 +434,14 @@ class IngestionPipeline:
         scheduled_admission = run_id is None and request.resume_automatically
         if run_id is None:
             if request.resume_automatically and request.continuation_batch_id is None:
-                batch_id = await latest_limited_batch(self.session_factory, request.as_json())
-                if batch_id is not None:
-                    request = replace(request, continuation_batch_id=batch_id)
+                planned = await limited_snapshot(self.session_factory, request.as_json())
+                if planned is not None:
+                    request = replace(
+                        request,
+                        continuation_batch_id=planned.id,
+                        planned_last_run_id=planned.last_run_id,
+                        planned_batch_update=planned.updated_at,
+                    )
             run_id = uuid4() if scheduled_admission else (await self.create_run(request)).id
         self._execution().run_id = run_id
         self._execution().generations = {}
@@ -637,6 +675,7 @@ class IngestionPipeline:
                 documents_entry["leads_created"] = processed.leads_created
                 documents_entry["documents_failed"] = processed.documents_failed
                 documents_entry["documents_skipped"] = processed.documents_skipped
+                documents_entry.update(processed.queue_counts)
                 if processed.documents_skipped:
                     summary.diagnostics.append(
                         f"documentos: {processed.documents_skipped} ignorado(s) por mudança de situação; verifique os arquivos"
@@ -782,12 +821,15 @@ class IngestionPipeline:
         if filters.max_pages is None and self.settings.crawl_max_pages:
             filters.max_pages = self.settings.crawl_max_pages
         details_by_id: dict[str, ConnectorResult[Any]] = {}
+        max_records = self.settings.crawl_max_records_per_source
+        window = max_records + 1 if max_records else 0
+        pending = None
+        coordinator = self._execution().coordinator
         if request.external_ids:
             discovery, details_by_id = await self._discover_by_ids(connector, request, summary)
         else:
-            coordinator = self._execution().coordinator
             pending = (
-                await coordinator.pending_result(connector.name, RawProcurement)
+                await coordinator.pending_result(connector.name, RawProcurement, limit=window)
                 if coordinator
                 else None
             )
@@ -796,7 +838,11 @@ class IngestionPipeline:
                 if pending is not None
                 else await self._discover_procurements(connector, request, filters, summary.run_id)
             )
-        discovery_record_ids = await self._persist_source_records(summary.run_id, discovery)
+        discovery_record_ids = (
+            coordinator.saved_page_ids[connector.name]
+            if coordinator and pending is not None
+            else await self._persist_source_records(summary.run_id, discovery)
+        )
         if discovery.unclassified_modality_rows:
             summary.source_results[connector.name]["unclassified_modality_rows"] = (
                 discovery.unclassified_modality_rows
@@ -817,7 +863,9 @@ class IngestionPipeline:
             ConnectorAvailability.EMPTY,
         } and (coordinator := self._execution().coordinator):
             await coordinator.failed_source(connector.name)
-        if discovery.availability is ConnectorAvailability.TEMPORARY_ERROR:
+        if discovery.availability is ConnectorAvailability.TEMPORARY_ERROR or (
+            discovery.http_error_status is not None and not discovery.is_available
+        ):
             summary.diagnostics.append(
                 f"{connector.name}: {discovery.diagnostic or 'temporary source error'}"
             )
@@ -830,18 +878,17 @@ class IngestionPipeline:
             return
 
         records = discovery.data
-        if coordinator := self._execution().coordinator:
+        if coordinator and pending is None:
             await coordinator.stage(
                 connector.name,
                 discovery,
                 self._source_id_map(discovery.raw_records, discovery_record_ids),
             )
-            records = await coordinator.select_records(connector.name, RawProcurement)
-        max_records = self.settings.crawl_max_records_per_source
+            records = await coordinator.select_records(connector.name, RawProcurement, limit=window)
         if max_records and len(records) > max_records:
             summary.diagnostics.append(
                 f"{connector.name}: limitado a {max_records} registro(s) por fonte "
-                f"({len(records)} encontrados)"
+                "(há registros pendentes)"
             )
             records = records[:max_records]
         await self._collect_records(
@@ -1012,7 +1059,11 @@ class IngestionPipeline:
                 discovery = await self._discover_price_registry_scopes(
                     price_connector, request, filters
                 )
-            discovery_ids = await self._persist_source_records(summary.run_id, discovery)
+            discovery_ids = (
+                coordinator.saved_page_ids[connector.name]
+                if coordinator and from_saved
+                else await self._persist_source_records(summary.run_id, discovery)
+            )
             self._note_partial_discovery(summary, connector.name, discovery)
             if discovery.availability not in {
                 ConnectorAvailability.AVAILABLE,
@@ -1030,6 +1081,7 @@ class IngestionPipeline:
                     connector.name,
                     discovery,
                     self._source_id_map(discovery.raw_records, discovery_ids),
+                    from_saved=from_saved,
                 )
                 records = await coordinator.select_records(
                     connector.name,
@@ -1111,8 +1163,12 @@ class IngestionPipeline:
         if filters.max_pages is None and self.settings.crawl_max_pages:
             filters.max_pages = self.settings.crawl_max_pages
         coordinator = self._execution().coordinator
+        max_records = self.settings.crawl_max_records_per_source
+        window = max_records + 1 if max_records else 0
         pending = (
-            await coordinator.pending_result(connector.name, RawContract) if coordinator else None
+            await coordinator.pending_result(connector.name, RawContract, limit=window)
+            if coordinator and not request.external_ids
+            else None
         )
         if request.external_ids:
             discovery, _ = await self._discover_by_ids(connector, request, summary)
@@ -1122,7 +1178,11 @@ class IngestionPipeline:
                 if pending is not None
                 else await contract_connector.discover_contracts(filters)
             )
-        discovery_record_ids = await self._persist_source_records(summary.run_id, discovery)
+        discovery_record_ids = (
+            coordinator.saved_page_ids[connector.name]
+            if coordinator and pending is not None
+            else await self._persist_source_records(summary.run_id, discovery)
+        )
         self._note_partial_discovery(summary, connector.name, discovery)
         if discovery.availability not in {
             ConnectorAvailability.AVAILABLE,
@@ -1141,18 +1201,17 @@ class IngestionPipeline:
             summary.diagnostics.append(f"{connector.name}: {discovery.availability.value}")
             return
         records = discovery.data
-        if coordinator := self._execution().coordinator:
+        if coordinator and pending is None:
             await coordinator.stage(
                 connector.name,
                 discovery,
                 self._source_id_map(discovery.raw_records, discovery_record_ids),
             )
-            records = await coordinator.select_records(connector.name, RawContract)
-        max_records = self.settings.crawl_max_records_per_source
+            records = await coordinator.select_records(connector.name, RawContract, limit=window)
         if max_records and len(records) > max_records:
             summary.diagnostics.append(
                 f"{connector.name}: limitado a {max_records} contrato(s) por fonte "
-                f"({len(records)} encontrados)"
+                "(há contratos pendentes)"
             )
             records = records[:max_records]
         await self._collect_records(
@@ -1473,10 +1532,22 @@ class IngestionPipeline:
                 result.update(result.pop("items_results"))
             if final_detail:
                 # Query the complete detail once, after every child response.
-                # This fresh response also checks the discovery global clock;
-                # a mismatched clock still prevents certification/reuse.
+                # A changed clock means the child responses may span versions.
                 assert callable(verify)
                 detail = await verify(raw.external_id)
+                if detail.is_available and (
+                    detail.data is None
+                    or official_global_time(detail.data, self.settings.timezone)
+                    != official_global_time(raw, self.settings.timezone)
+                ):
+                    detail = detail.model_copy(
+                        update={
+                            "data": None,
+                            "availability": ConnectorAvailability.TEMPORARY_ERROR,
+                            "detail_conflict": "version",
+                            "diagnostic": "dataAtualizacaoGlobal ausente ou divergente no detalhe do PNCP",
+                        }
+                    )
                 result["detail"] = result["version_check"] = detail
             elif global_version:
                 result["version_check"] = ConnectorResult(
@@ -1576,6 +1647,21 @@ class IngestionPipeline:
                 values[key] for key in ("detail", "items", "documents", "results")
             )
             enriched = detail.data if detail.is_available and detail.data is not None else raw
+            # A temporary detail outage need not discard independently identified items.
+            # Never project a conflicting bundle or infer retractions from a failed check.
+            use_children = detail.detail_conflict is None and (
+                raw.source != "pncp" or not _detail_failed(detail)
+            )
+            usable_items = items.data if items.is_available else []
+            if not use_children:
+                usable_items = [
+                    row
+                    for row in usable_items
+                    if detail.detail_conflict is None
+                    and detail.availability is ConnectorAvailability.TEMPORARY_ERROR
+                    and row.source == raw.source
+                    and row.procurement_external_id == raw.external_id
+                ]
             persisted = [stored[key] for key in ("detail", "items", "documents", "results")]
             discovery_projection = None
             if enriched is not raw and raw_source_id is not None:
@@ -1590,13 +1676,14 @@ class IngestionPipeline:
             created = await self._persist_procurement_bundle(
                 run_id,
                 enriched,
-                items.data if items.is_available else [],
+                usable_items,
                 [row for row in documents.data if documents.is_complete or row.active is not False]
-                if documents.is_available
+                if use_children and documents.is_available
                 else [],
                 [row for row in results.data if results.is_complete or not row.is_cancelled]
-                if results.is_available
+                if use_children and results.is_available
                 else [],
+                results_complete=results.is_complete,
                 source_record_id=(
                     self._source_id_for(enriched, detail, persisted[0])
                     if detail.is_available
@@ -1641,6 +1728,8 @@ class IngestionPipeline:
         fallback_item_source_record_id: UUID | None = None,
         fallback_term_source_record_id: UUID | None = None,
     ) -> bool:
+        from app.services.ingestion.payments import PaymentIngestionService
+
         async with write_session(self.session_factory) as session:
             await self._assert_fence(session)
             source_record = (
@@ -1672,6 +1761,7 @@ class IngestionPipeline:
                 )
                 session.add(contract)
                 await session.flush()
+            previous_identity = PaymentIngestionService.contract_identity(contract)
             raw_supplier = normalize_cnpj(raw.supplier_cnpj)
             supplier_cnpj = raw_supplier if is_valid_cnpj(raw_supplier) else None
             for name, value in {
@@ -1799,6 +1889,13 @@ class IngestionPipeline:
                     session, contract.id, raw, terms_result, term_source_record_ids
                 )
             await session.flush()
+            if not created and previous_identity != PaymentIngestionService.contract_identity(
+                contract
+            ):
+                await PaymentIngestionService.revalidate_contract_payments(
+                    session, contract, tracker, self.settings.timezone
+                )
+                await session.flush()
             self._record().outcome = tracker.outcome
             await self._save_verification(session)
             if coordinator := self._execution().coordinator:
@@ -2223,11 +2320,11 @@ class IngestionPipeline:
                 )
             )
         )
-        if incomplete:
+        if incomplete and result.http_error_status is None:
             summary.diagnostics.append(
                 f"{source}/{external_id}: {kind} incompleto; dados parciais preservados"
             )
-        if status in {
+        if result.http_error_status is not None or status in {
             ConnectorAvailability.TEMPORARY_ERROR,
             ConnectorAvailability.ACCESS_RESTRICTED,
         }:
@@ -2400,6 +2497,7 @@ class IngestionPipeline:
         fallback_item_source_record_id: UUID | None = None,
         fallback_document_source_record_id: UUID | None = None,
         fallback_result_source_record_id: UUID | None = None,
+        results_complete: bool = True,
     ) -> bool:
         async with write_session(self.session_factory) as session:
             await self._assert_fence(session)
@@ -2433,6 +2531,17 @@ class IngestionPipeline:
                 )
                 session.add(procurement)
                 await session.flush()
+            if (
+                raw.source == "pncp"
+                and raw.last_source_update_at is not None
+                and procurement.last_source_update_at is not None
+                and raw.last_source_update_at < procurement.last_source_update_at
+            ):
+                # A late snapshot can contain children with no clock or even a
+                # new supplier. Field-by-field checks cannot reject a new row.
+                # The pages have already been retained as SourceRecords.
+                items, documents, results = [], [], []
+                tracker.outcome.stale = True
             self._apply_procurement(procurement, raw)
             fallback_observations = {}
             if discovery_projection:
@@ -2495,6 +2604,7 @@ class IngestionPipeline:
                 item_map,
                 result_source_record_ids or {},
                 fallback_result_source_record_id,
+                complete=results_complete,
             )
             await session.flush()
             await refresh_procurement_phase(session, procurement)
@@ -2671,7 +2781,12 @@ class IngestionPipeline:
         source_record_ids: dict[str, UUID],
         fallback_source_record_id: UUID | None = None,
     ) -> None:
-        from app.services.documents.identity import existing_document, register_alias
+        from app.services.documents.identity import (
+            canonical_document_ids,
+            existing_document,
+            mark_reactivation_pending,
+            register_alias,
+        )
 
         for raw in documents:
             fingerprint = stable_fingerprint("document", procurement.id, raw.download_url)
@@ -2688,6 +2803,11 @@ class IngestionPipeline:
                 entity = await session.scalar(
                     select(Document).where(Document.fingerprint == fingerprint)
                 )
+                if entity is not None:
+                    # A local content version retains the initial URL fingerprint
+                    # on its historical row. Follow the alias to the current one.
+                    canonical_id = (await canonical_document_ids(session, [entity.id]))[0]
+                    entity = await session.get_one(Document, canonical_id)
             if entity is not None:
                 old_record = (
                     await session.get(SourceRecord, entity.source_record_id)
@@ -2725,16 +2845,21 @@ class IngestionPipeline:
                 await register_alias(session, entity, url=raw.download_url, record=source_record)
             else:
                 was_active = entity.is_active
+                previous_source_id = entity.source_record_id
                 if tracker := session.info.get("field_update_tracker"):
                     tracker.register(entity, raw)
                 entity.source_record_id = source_record_id
                 entity.document_type = raw.document_type or entity.document_type
                 entity.title = raw.title or entity.title
                 entity.mime_type = raw.mime_type or entity.mime_type
-                entity.is_active = active
+                if raw.active is not None:
+                    entity.is_active = raw.active
                 entity.published_at = raw.published_at or entity.published_at
                 # Reject stale source values before changing extraction or derived facts.
                 await session.flush()
+                if raw.active is not None and entity.is_active != raw.active:
+                    entity.source_record_id = previous_source_id
+                    continue
                 await register_alias(session, entity, url=raw.download_url, record=source_record)
                 if entity.is_active == was_active:
                     continue
@@ -2742,25 +2867,14 @@ class IngestionPipeline:
                 entity.deactivated_at = None if active else datetime.now(UTC)
                 if not active and entity.extraction_status is ExtractionStatus.PENDING:
                     entity.extraction_status = ExtractionStatus.UNSUPPORTED
-                elif (
-                    active
-                    and not was_active
-                    and entity.extraction_status is ExtractionStatus.UNSUPPORTED
-                ):
+                if active:
+                    # An explicit reactivation certifies availability only. Do
+                    # not expose the old file's evidence until it is checked.
+                    await mark_reactivation_pending(session, entity)
                     entity.extraction_status = ExtractionStatus.PENDING
                     entity.extraction_error = None
                     entity.next_attempt_at = None
-                if (
-                    active
-                    and not was_active
-                    and await session.scalar(
-                        select(Document.id).where(Document.parent_document_id == entity.id).limit(1)
-                    )
-                ):
-                    # Withdrawn archive members stay inactive until the current
-                    # archive is downloaded and its membership is verified again.
-                    entity.extraction_status = ExtractionStatus.PENDING
-                if not active:
+                else:
                     from app.services.ingestion.processor import suspend_document_derivatives
 
                     await suspend_document_derivatives(session, entity.id)
@@ -2801,103 +2915,145 @@ class IngestionPipeline:
         item_map: dict[str, ProcurementItem],
         source_record_ids: dict[str, UUID],
         fallback_source_record_id: UUID | None = None,
+        *,
+        complete: bool = True,
     ) -> None:
+        from app.services.event_detection.authority import (
+            explicit_nonaward,
+            nonaward_status,
+            nonaward_supplier,
+        )
+        from app.services.ingestion.result_revisions import (
+            accepted_results,
+            duplicated_pncp_results,
+            register_result,
+            restore_result,
+            retire_result,
+        )
+
+        if not results:
+            return
+        if not complete and any(row.source == "pncp" for row in results):
+            ambiguous = await duplicated_pncp_results(session, source_record_ids.values())
+            if ambiguous:
+                if tracker := session.info.get("field_update_tracker"):
+                    tracker.outcome.conflicted = True
+                results = [
+                    row
+                    for row in results
+                    if row.source != "pncp"
+                    or (
+                        str(row.item_number).strip(),
+                        str(row.raw_payload.get("sequencialResultado")).strip(),
+                    )
+                    not in ambiguous
+                ]
+        # Each historical fingerprint includes the company. Match the official
+        # result across companies without changing its original participant ID.
+        previous = await accepted_results(session, procurement.id)
         for raw in results:
             source_record_id = self._reference_id(
                 source_record_ids, raw.source_record_ref, fallback_source_record_id
             )
-            # Cancelled outcomes and natural persons are retained in SourceRecord,
-            # but never represented as an active awarded company.
-            if raw.is_cancelled:
-                cnpj = normalize_cnpj(raw.supplier_cnpj)
-                company = (
-                    await session.scalar(select(Company).where(Company.cnpj == cnpj))
-                    if cnpj and is_valid_cnpj(cnpj)
-                    else None
-                )
-                if company is not None:
-                    item = await self._result_item(session, procurement, raw, item_map)
-                    fingerprint = stable_fingerprint(
-                        "participant",
-                        procurement.id,
-                        company.id,
-                        item.id if item else None,
-                        (
-                            ParticipantRole.AWARDED
-                            if raw.role.lower() == "awarded"
-                            else ParticipantRole.WINNER
-                        ).value,
-                        raw.external_id,
-                    )
-                    participant = await session.scalar(
-                        select(Participant).where(Participant.fingerprint == fingerprint)
-                    )
-                    if participant is not None:
-                        participant.source_record_id = source_record_id
-                        participant.status = raw.result_status or "cancelado"
-                        participant.status_code = ParticipantStatus.CANCELLED
-                        await session.flush()
-                        from app.services.ingestion.processor import (
-                            review_cancelled_award_derivatives,
-                        )
-
-                        await review_cancelled_award_derivatives(session, participant)
-                continue
-            if raw.person_type and raw.person_type.upper() in {"F", "PF", "CPF"}:
-                continue
-            from app.services.event_detection.authority import nonaward_supplier
-
-            if nonaward_supplier(raw.supplier_name):
-                continue  # Also guard DTOs already saved by an older continuation.
+            negative = explicit_nonaward(raw.result_status) or explicit_nonaward(raw.supplier_name)
+            withdrawn = raw.is_cancelled or negative
             cnpj = normalize_cnpj(raw.supplier_cnpj)
-            if not cnpj or not is_valid_cnpj(cnpj):
+            if not withdrawn and (
+                nonaward_supplier(raw.supplier_name)
+                or nonaward_status(raw.result_status)
+                or (raw.person_type or "").upper() in {"F", "PF", "CPF"}
+                or not cnpj
+                or not is_valid_cnpj(cnpj)
+            ):
                 continue
-            company = await self._get_or_create_company(session, cnpj, raw.supplier_name)
-
             item = await self._result_item(session, procurement, raw, item_map)
+            item_id = item.id if item else None
             role = (
                 ParticipantRole.AWARDED if raw.role.lower() == "awarded" else ParticipantRole.WINNER
             )
-            fingerprint = stable_fingerprint(
-                "participant",
-                procurement.id,
-                company.id,
-                item.id if item else None,
-                role.value,
-                raw.external_id,
+
+            key = (item_id, role.value, raw.external_id)
+            sequence = str(raw.raw_payload.get("sequencialResultado", ""))
+            official = (
+                raw.source == "pncp"
+                and item is not None
+                and sequence.isdecimal()
+                and int(sequence) > 0
+                and raw.external_id
+                == f"{raw.procurement_external_id}:item:{item.item_number}:result:{sequence}"
             )
+            matches = [
+                result
+                for result in previous.get((raw.source, item_id), [])
+                if result.participant.fingerprint
+                == stable_fingerprint(
+                    "participant", procurement.id, result.participant.company_id, *key
+                )
+                and (official or result.cnpj == cnpj)
+            ]
+            if matches and source_record_id and not raw.observed_at:
+                record = await session.get(SourceRecord, source_record_id)
+                if record is not None:
+                    raw = raw.model_copy(update={"observed_at": record.collected_at})
+            if any(result.newer_than(raw) for result in matches):
+                if tracker := session.info.get("field_update_tracker"):
+                    tracker.outcome.stale = True
+                continue
+            if not complete and (withdrawn or any(old.cnpj != cnpj for old in matches)):
+                continue
+            for old in matches:
+                if withdrawn or old.cnpj != cnpj:
+                    # An omitted sequence or an uninformative label cannot
+                    # invalidate a result. Older adapters have explicit IDs
+                    # and support only exact-company cancellations.
+                    if (official and await old.confirms_sequence(session, raw)) or (
+                        raw.is_cancelled and (raw.source != "pncp" or not raw.raw_payload)
+                    ):
+                        await retire_result(session, old.participant, raw, source_record_id)
+            if withdrawn or not cnpj:
+                continue
+            company = await self._get_or_create_company(session, cnpj, raw.supplier_name)
+            fingerprint = stable_fingerprint("participant", procurement.id, company.id, *key)
             participant = await session.scalar(
                 select(Participant).where(Participant.fingerprint == fingerprint)
             )
             if participant is None:
-                session.add(
-                    Participant(
-                        procurement_id=procurement.id,
-                        company_id=company.id,
-                        item_id=item.id if item else None,
-                        participation_role=role,
-                        final_value=raw.total_value,
-                        rank=raw.rank,
-                        status=raw.result_status,
-                        status_code=participant_status_code(role.value, raw.result_status),
-                        source=raw.source,
-                        source_record_id=source_record_id,
-                        confidence=Decimal("1"),
-                        fingerprint=fingerprint,
-                    )
+                participant = Participant(
+                    procurement_id=procurement.id,
+                    company_id=company.id,
+                    item_id=item_id,
+                    participation_role=role,
+                    final_value=raw.total_value,
+                    rank=raw.rank,
+                    status=raw.result_status,
+                    status_code=participant_status_code(role.value, raw.result_status),
+                    source=raw.source,
+                    source_record_id=source_record_id,
+                    confidence=Decimal("1"),
+                    fingerprint=fingerprint,
                 )
+                session.add(participant)
             else:
+                if not complete and participant.status_code in {
+                    ParticipantStatus.UNKNOWN,
+                    ParticipantStatus.CANCELLED,
+                }:
+                    continue
                 participant.source_record_id = source_record_id
                 participant.final_value = (
                     raw.total_value if raw.total_value is not None else participant.final_value
                 )
                 participant.rank = raw.rank if raw.rank is not None else participant.rank
                 participant.status = raw.result_status or participant.status
-                new_code = participant_status_code(
-                    participant.participation_role.value, participant.status
-                )
+                restoring = participant.status_code is ParticipantStatus.UNKNOWN
+                new_code = participant_status_code(role.value, raw.result_status)
                 if new_code is not ParticipantStatus.UNKNOWN or participant.status_code is None:
                     participant.status_code = new_code
+                if restoring:
+                    register_result(session, participant, raw)
+                    await restore_result(session, participant)
+                    continue
+            register_result(session, participant, raw)
 
     async def _cancellation_requested(self, run_id: UUID) -> bool:
         """Return True when an operator asked to stop this run."""

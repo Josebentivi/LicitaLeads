@@ -7,10 +7,11 @@ import json
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol, runtime_checkable
 
+from app.connectors._common import to_datetime
 from app.connectors.base import ConnectorResult, RawPayment
 
 
@@ -109,31 +110,27 @@ def parse_brazilian_money(value: Any) -> Decimal | None:
     return -result if negative else result
 
 
-def parse_brazilian_date(value: Any) -> datetime | None:
-    """Parse the date formats published by Fiorilli/SCPI portals."""
+def parse_brazilian_date(value: Any, source_timezone: str = "America/Sao_Paulo") -> datetime | None:
+    """Interpret civil dates locally and preserve any published UTC offset."""
 
     text = clean_text(value)
     if not text:
         return None
+    iso = to_datetime(text, source_timezone)
+    if iso is not None:
+        return iso
     for pattern in (
         "%d/%m/%Y %H:%M:%S",
         "%d/%m/%Y %H:%M",
         "%d/%m/%Y",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%d %H:%M",
-        "%Y-%m-%d",
         "%d-%m-%Y",
     ):
         try:
-            parsed = datetime.strptime(text[:19], pattern)
-            return parsed.replace(tzinfo=UTC)
+            parsed = datetime.strptime(text, pattern)
         except ValueError:
             continue
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
+        return to_datetime(parsed, source_timezone)
+    return None
 
 
 def row_fingerprint(source_id: str, row: dict[str, Any]) -> str:

@@ -67,11 +67,8 @@ def test_company_sections_review_draft_and_rescore(browser, runtime):
         )
         assert connection.execute("select count(*) from outreach_drafts").fetchone()[0] == 1
         assert connection.execute("select count(*) from lead_score_revisions").fetchone()[0] == 1
-    import tempfile
-    from pathlib import Path
-
     browser.execute_script("window.scrollTo(0, 0)")
-    browser.save_screenshot(str(Path(tempfile.gettempdir()) / "licitaleads-company-preview.png"))
+    browser.save_screenshot(str(runtime.root / "licitaleads-company-preview.png"))
     browser.set_window_size(390, 844)
     browser.get(runtime.url + f"/empresas/{CNPJ}")
     assert browser.execute_script(

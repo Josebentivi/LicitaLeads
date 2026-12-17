@@ -1,5 +1,5 @@
 <div id="crawl-table"
-     hx-get="/crawls/table{% if focused_run %}?run={{ focused_run }}{% endif %}" hx-trigger="crawls:changed from:body{% if has_active %}, every 5s{% endif %}" hx-swap="outerHTML">
+     hx-get="/crawls/table{% if focused_run %}?run={{ focused_run }}{% elif history_page > 1 %}?page={{ history_page }}{% endif %}" hx-trigger="crawls:changed from:body{% if has_active %}, every 5s{% endif %}" hx-swap="outerHTML">
   <section class="panel table-wrap">
     <table class="crawl-table">
       <thead>
@@ -123,4 +123,11 @@
       </tbody>
     </table>
   </section>
+  {% if not focused_run and (history_has_next or history_page > 1) %}
+  <nav class="pagination" aria-label="Páginas do histórico de coletas">
+    {% if history_page > 1 %}<a href="/crawls?page={{ history_page - 1 }}#crawl-table" rel="prev">Anterior</a>{% endif %}
+    <span>Página {{ history_page }}</span>
+    {% if history_has_next %}<a href="/crawls?page={{ history_page + 1 }}#crawl-table" rel="next">Próxima</a>{% endif %}
+  </nav>
+  {% endif %}
 </div>

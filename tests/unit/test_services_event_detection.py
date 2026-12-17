@@ -1,5 +1,7 @@
 # ruff: noqa: E501
 
+import pytest
+
 from app.services.event_detection import (
     CompanyReference,
     DocumentEvidence,
@@ -10,6 +12,8 @@ from app.services.event_detection import (
     ReasonCategory,
     associate_company,
 )
+from app.services.event_detection.authority import nonaward_status
+from app.services.event_detection.detector import event_act_excerpt
 
 COMPANY = CompanyReference("company-1", "ABC Equipamentos Ltda.", "04.252.011/0001-10")
 
@@ -126,3 +130,101 @@ def test_participant_detector_does_not_trust_negated_or_conditional_roles() -> N
     assert participants[0].role is ParticipationRole.PARTICIPANT
     assert participants[0].status is None
     assert participants[0].requires_manual_review is True
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "não foi a vencedora",
+        "a vencedora foi outra empresa",
+        "não chegou a ser declarada vencedora",
+        "caso seja vencedora, assinará o contrato",
+        "não teve a proposta homologada",
+        "requereu que sua proposta seja homologada",
+        "alegou que a proposta da concorrente foi homologada",
+        "questionou o valor adjudicado ao concorrente",
+        "apresentou recurso contra a empresa declarada vencedora",
+        "apresentou recurso contra o vencedor do item 1",
+        "foi inabilitada e apresentou recurso contra o vencedor",
+    ],
+)
+def test_award_requires_a_positive_decision_for_this_party(sentence: str) -> None:
+    text = f"Licitante ABC Equipamentos Ltda., CNPJ {COMPANY.cnpj}, {sentence}."
+    evidence = DocumentEvidence(text=text, document_type="ata")
+    [participant] = ParticipantDetector().detect(evidence, known_companies=[COMPANY])
+    assert participant.role is ParticipationRole.PARTICIPANT
+    events = EventDetector().detect(evidence, known_companies=[COMPANY])
+    types = {event.event_type for event in events}
+    for kind in (EventType.WINNER_DECLARED, EventType.ADJUDICATED, EventType.HOMOLOGATED):
+        assert kind not in types
+        assert event_act_excerpt(kind, text, company=COMPANY) is None
+    if "apresentou recurso" in sentence:
+        assert EventType.APPEAL_SUBMITTED in types
+    if "foi inabilitada" in sentence:
+        assert EventType.INELIGIBLE in types
+        assert participant.status == "ineligible"
+
+
+@pytest.mark.parametrize(
+    "sentence,role,kind",
+    [
+        ("foi declarada vencedora", ParticipationRole.WINNER, EventType.WINNER_DECLARED),
+        ("sagrou-se vencedora", ParticipationRole.WINNER, EventType.WINNER_DECLARED),
+        ("foi adjudicada", ParticipationRole.AWARDED, EventType.ADJUDICATED),
+    ],
+)
+def test_direct_award_keeps_the_documented_role_and_event(sentence, role, kind) -> None:
+    text = f"Licitante ABC Equipamentos Ltda., CNPJ {COMPANY.cnpj}, {sentence}."
+    evidence = DocumentEvidence(text=text, document_type="ata")
+    [participant] = ParticipantDetector().detect(evidence, known_companies=[COMPANY])
+    assert participant.role is role
+    assert event_act_excerpt(kind, text, company=COMPANY) == text
+
+
+@pytest.mark.parametrize(
+    "prefix,role",
+    [
+        ("Fornecedor vencedor:", ParticipationRole.WINNER),
+        ("Item 1 adjudicado em favor da empresa", ParticipationRole.AWARDED),
+        ("Licitante Empresa Vencedora Ltda.", ParticipationRole.PARTICIPANT),
+    ],
+)
+def test_only_explicit_award_labels_before_cnpj_confirm_an_award(prefix, role) -> None:
+    text = f"{prefix} ABC Equipamentos Ltda., CNPJ {COMPANY.cnpj}."
+    evidence = DocumentEvidence(text=text, document_type="ata")
+    [participant] = ParticipantDetector().detect(evidence)
+    assert participant.role is role
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["NÃO HOMOLOGADO", "Não-adjudicada", "Sem vencedor", "Deserto", "Fracassado", "não informado"],
+)
+def test_negative_result_status(status: str) -> None:
+    assert nonaward_status(status)
+
+
+@pytest.mark.parametrize("status", [None, "Informado", "Homologado", "Cancelado", "Adjudicada"])
+def test_other_result_status_preserves_its_own_lifecycle(status: str | None) -> None:
+    assert not nonaward_status(status)
+
+
+@pytest.mark.parametrize("detector", [ParticipantDetector(), EventDetector()])
+def test_quotes_have_absolute_offsets_including_page_separator_and_indentation(detector) -> None:
+    first = "Página anterior da ata.\n\n"
+    act = f"Licitante ABC Equipamentos Ltda., CNPJ {COMPANY.cnpj}, apresentou recurso."
+    page = "Cabeçalho\r\n  " + "Registro da sessão. " * 20 + act + "   \n"
+    full_text = first + page
+    evidence = DocumentEvidence(
+        text=page,
+        document_type="ata",
+        start_offset=len(first),
+        end_offset=len(full_text),
+        page_number=2,
+        locator="page:2",
+    )
+    [finding] = detector.detect(evidence, known_companies=[COMPANY])
+    quote = finding.evidence
+    assert act in quote.text
+    assert quote.page_number == 2 and quote.locator == "page:2"
+    assert full_text[quote.start_offset : quote.end_offset] == quote.text

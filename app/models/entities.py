@@ -73,6 +73,7 @@ class Procurement(UUIDPrimaryKeyMixin, TimestampMixin, FingerprintMixin, Base):
             "modality_key",
         ),
         Index("ix_procurements_dates", "publication_at", "proposal_end_at"),
+        Index("ix_procurements_created_at", "created_at"),
         Index("ix_procurements_estimated_value", "estimated_value"),
         Index("ix_procurements_procurement_type", "procurement_type"),
     )
@@ -215,6 +216,7 @@ class SourceRecord(UUIDPrimaryKeyMixin, FingerprintMixin, Base):
     __table_args__ = (
         Index("ix_source_records_source_collected", "source", "collected_at"),
         Index("ix_source_records_response_hash", "response_hash"),
+        Index("ix_source_records_latest", "collected_at", "http_status", "availability"),
     )
 
     crawl_run_id: Mapped[UUID | None] = mapped_column(
@@ -376,6 +378,7 @@ class Document(UUIDPrimaryKeyMixin, FingerprintMixin, Base):
     __tablename__ = "documents"
     __table_args__ = (
         Index("ix_documents_procurement_type", "procurement_id", "document_type"),
+        Index("ix_documents_active_status", "is_active", "extraction_status"),
         Index("ix_documents_file_hash", "file_hash"),
     )
 

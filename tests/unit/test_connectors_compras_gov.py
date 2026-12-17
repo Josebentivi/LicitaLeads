@@ -326,6 +326,15 @@ async def test_compras_participants_exclude_people_and_cancelled_results() -> No
             "situacaoCompraItemResultadoNome": "Cancelado",
             "dataCancelamentoPncp": "2026-09-16T09:00:00",
         },
+        {
+            "idCompraItem": "item-4",
+            "numeroItemPncp": 4,
+            "sequencialResultado": 1,
+            "niFornecedor": "04252011000110",
+            "tipoPessoa": "PJ",
+            "nomeRazaoSocialFornecedor": "Proponente Ltda.",
+            "situacaoCompraItemResultadoNome": "Não homologado",
+        },
     ]
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -334,7 +343,7 @@ async def test_compras_participants_exclude_people_and_cancelled_results() -> No
             200,
             json={
                 "resultado": rows,
-                "totalRegistros": 3,
+                "totalRegistros": len(rows),
                 "totalPaginas": 1,
                 "paginasRestantes": 0,
             },
@@ -348,6 +357,8 @@ async def test_compras_participants_exclude_people_and_cancelled_results() -> No
     result = await connector.fetch_participants("98092105900012026")
 
     assert result.availability is DataAvailability.AVAILABLE
+    assert result.is_complete
+    assert result.raw_records[0].raw_payload["resultado"] == rows
     assert [participant.company_name for participant in result.data] == ["Empresa válida Ltda."]
     assert result.data[0].participation_role == "awarded"
     await raw_client.aclose()

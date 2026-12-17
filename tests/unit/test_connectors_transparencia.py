@@ -209,6 +209,37 @@ async def test_http_400_is_not_reported_as_temporary() -> None:
     await raw_client.aclose()
 
 
+@pytest.mark.parametrize("finais", [False, True])
+async def test_erro_http_informa_operacao_e_pagina_sem_expor_token(finais):
+    token = "segredo-do-teste"
+
+    def resposta(request):
+        if finais and request.url.path.endswith("documentos-por-favorecido"):
+            linhas = [
+                {
+                    "documento": "153173152532025OB008929",
+                    "codigoFavorecido": "52246769000198",
+                    "favorecidoIntermediario": True,
+                }
+            ]
+            return httpx.Response(200, json=linhas if request.url.params["pagina"] == "1" else [])
+        return httpx.Response(
+            422, text=f"espelho do cabeçalho {request.headers['chave-api-dados']}"
+        )
+
+    settings = Settings(app_env="test", transparencia_api_key=token)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(resposta)) as cliente:
+        portal = TransparenciaPaymentsConnector(
+            settings, http_client=AsyncHTTPClient(settings, client=cliente, max_retries=0)
+        )
+        resultado = await portal.discover_payments(company_cnpj="00000000000191", year=2025)
+    assert not resultado.is_complete and resultado.http_error_status == 422
+    diagnostico = resultado.diagnostic or ""
+    assert ("favorecidos finais" if finais else "pagamentos federais") in diagnostico
+    assert "HTTP 422" in diagnostico and "página 1" in diagnostico
+    assert token not in diagnostico and "espelho" not in diagnostico
+
+
 @pytest.mark.asyncio
 async def test_multipage_payments_reference_the_page_that_contains_them() -> None:
     def handler(request: httpx.Request) -> httpx.Response:

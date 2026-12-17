@@ -42,6 +42,91 @@ async def test_detail_throttle_is_scoped_across_records_without_throttling_items
         assert http._origin_pacing["https://pncp.test/"].cooldown_until > 0
 
 
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        {"orgaoEntidade": {"cnpj": "00000000000191"}},
+        {"anoCompra": 2025},
+        {"sequencialCompra": 2},
+        {"numeroControlePNCP": "12345678000199-2-000001/2026"},
+    ],
+)
+async def test_pncp_rejects_conflicting_detail_fields_and_keeps_the_response(conflict):
+    control = "12345678000199-1-000001/2026"
+    payload = {"numeroControlePNCP": control, **conflict}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+    ) as client:
+        connector = PNCPConnector(
+            _settings(), http_client=AsyncHTTPClient(_settings(), client=client)
+        )
+        detail = await connector.fetch_procurement(control)
+    assert detail.availability is DataAvailability.TEMPORARY_ERROR
+    assert detail.data is None
+    assert detail.raw_records[0].raw_payload == payload
+
+
+async def test_pncp_accepts_matching_composite_detail_without_control_number():
+    payload = {
+        "orgaoEntidade": {"cnpj": "12.345.678/0001-99"},
+        "anoCompra": "2026",
+        "sequencialCompra": "000001",
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+    ) as client:
+        connector = PNCPConnector(
+            _settings(), http_client=AsyncHTTPClient(_settings(), client=client)
+        )
+        detail = await connector.fetch_procurement("12345678000199:2026:1")
+    assert detail.is_complete
+    assert detail.data.external_id == "12345678000199:2026:1"
+
+
+@pytest.mark.parametrize("error", [None, 404, 422], ids=["wrong-item", "404", "422"])
+async def test_pncp_failed_item_keeps_other_awards_without_certifying_the_list(error):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/itens"):
+            return httpx.Response(
+                200, json=[{"numeroItem": i, "temResultado": True} for i in (1, 2)]
+            )
+        if request.url.path.endswith("/2/resultados") and error:
+            return httpx.Response(error, text="conteúdo remoto que não deve constar do diagnóstico")
+        # O segundo item devolve, indevidamente, o resultado do primeiro.
+        return httpx.Response(200, json=[{"numeroItem": 1, "niFornecedor": "04252011000110"}])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        connector = PNCPConnector(
+            _settings(), http_client=AsyncHTTPClient(_settings(), client=client)
+        )
+        results = await connector.fetch_results("12345678000199-1-000001/2026")
+    assert results.is_available and results.partial and not results.is_complete
+    assert [row.item_number for row in results.data] == ["1"]
+    assert results.http_error_status == error
+    if error:
+        assert f"HTTP {error}" in results.diagnostic
+        assert "conteúdo remoto" not in results.diagnostic
+
+
+async def test_pncp_failed_items_cannot_be_replaced_while_collecting_results():
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(404)
+
+    external_id = "12345678000199-1-000001/2026"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        connector = PNCPConnector(
+            _settings(), http_client=AsyncHTTPClient(_settings(), client=client)
+        )
+        items = await connector.fetch_items(external_id)
+        results = await connector.fetch_results(external_id)
+    assert len(calls) == 1
+    assert items.partial and results.partial
+    assert items.http_error_status == results.http_error_status == 404
+
+
 @pytest.mark.asyncio
 async def test_pncp_discovery_paginates_filters_and_deduplicates() -> None:
     requests: list[httpx.Request] = []
@@ -216,6 +301,26 @@ async def test_pncp_partial_pagination_does_not_claim_empty_data() -> None:
     assert len(result.raw_records) == 1
     assert result.data == []
     await raw_client.aclose()
+
+
+@pytest.mark.parametrize("code", [403, 404, 422])
+async def test_pncp_http_error_in_procurement_discovery_keeps_status(code):
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(code, text="conteúdo remoto"))
+    ) as client:
+        connector = PNCPConnector(
+            _settings(), http_client=AsyncHTTPClient(_settings(), client=client)
+        )
+        result = await connector.discover_procurements(
+            ProcurementFilters(modalities=["pregao_eletronico", "dispensa"])
+        )
+    assert result.partial and not result.is_complete
+    assert result.availability is (
+        DataAvailability.ACCESS_RESTRICTED if code == 403 else DataAvailability.TEMPORARY_ERROR
+    )
+    assert result.http_error_status == code
+    assert f"HTTP {code}" in result.diagnostic
+    assert "conteúdo remoto" not in result.diagnostic
 
 
 @pytest.mark.asyncio

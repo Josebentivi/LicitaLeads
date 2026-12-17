@@ -172,15 +172,16 @@ class FiorilliPaymentConnector:
                     params=params,
                     raw_payload=response.payload,
                 )
-            rows = [
-                row
-                for row in rows
-                if str(clean_text(row.get("EMPRESA")) or "") == self.source.entity_code
-            ]
-        if normalized_cnpj:
-            rows = [row for row in rows if self._row_cnpj(row) == normalized_cnpj]
-
-        commitments = [row for row in rows if (parse_brazilian_money(row.get("PAGO")) or 0) > 0]
+        commitments = [
+            (line, row)
+            for line, row in enumerate(rows, 1)
+            if (
+                not self.source.filter_client_entity
+                or clean_text(row.get("EMPRESA")) == self.source.entity_code
+            )
+            and (not normalized_cnpj or self._row_cnpj(row) == normalized_cnpj)
+            and (parse_brazilian_money(row.get("PAGO")) or 0) > 0
+        ]
         if not commitments:
             raw = self._raw_record(url, params, response.payload, response.status_code)
             return ConnectorResult(
@@ -216,7 +217,7 @@ class FiorilliPaymentConnector:
             else 0
         )
         detailed = 0
-        for position, row in enumerate(commitments):
+        for position, (line, row) in enumerate(commitments):
             if include_details and position < detail_limit:
                 detail = await self._fetch_detail(year, row)
                 if detail is not None:
@@ -272,6 +273,11 @@ class FiorilliPaymentConnector:
             )
             if aggregate is not None:
                 payments.append(aggregate)
+            else:
+                self._note(
+                    diagnostics,
+                    f"linha {line} recusada por falta de CNPJ válido ou nome do fornecedor",
+                )
 
         if include_details and len(commitments) > detail_limit:
             diagnostics.append(
@@ -297,7 +303,7 @@ class FiorilliPaymentConnector:
                     source_url_value=source_url(url, params),
                     source_record_ref=list_ref,
                 )
-                for row in commitments
+                for _, row in commitments
             }
             payments = []
             replaced: set[str | None] = set()
@@ -316,10 +322,11 @@ class FiorilliPaymentConnector:
         if not payments:
             return ConnectorResult(
                 data=[],
-                availability=DataAvailability.EMPTY,
+                availability=DataAvailability.TEMPORARY_ERROR,
                 source_urls=[source_url(url, params)],
                 raw_records=raw_records,
                 diagnostic="; ".join(diagnostics) or None,
+                partial=True,
             )
 
         return ConnectorResult(
@@ -399,6 +406,10 @@ class FiorilliPaymentConnector:
         amount = parse_brazilian_money(row.get("PAGO"))
         if amount is None or amount <= 0:
             return None
+        supplier = self._row_cnpj(row)
+        name = clean_text(row.get("NOMEFOR"))
+        if not supplier and not name:
+            return None
         commitment = clean_text(row.get("CODIGO"))
         key = clean_text(row.get("PKEMP")) or commitment or "sem-chave"
         return RawPayment(
@@ -415,8 +426,8 @@ class FiorilliPaymentConnector:
             commitment_number=commitment,
             commitment_external_id=self._commitment_external_id(year, row),
             status="agregado_por_empenho",
-            supplier_cnpj=self._row_cnpj(row),
-            supplier_name=clean_text(row.get("NOMEFOR")),
+            supplier_cnpj=supplier,
+            supplier_name=name,
         )
 
     def _map_detail(
@@ -434,6 +445,9 @@ class FiorilliPaymentConnector:
         detail_cnpj = self._row_cnpj(row)
         parent_cnpj = self._row_cnpj(parent)
         if detail_cnpj and parent_cnpj and detail_cnpj != parent_cnpj:
+            return None
+        name = clean_text(row.get("FORNECEDOR")) or clean_text(parent.get("NOMEFOR"))
+        if not (parent_cnpj or detail_cnpj or name):
             return None
         detail_commitment = clean_text(row.get("EMPENHO"))
         parent_commitment = clean_text(parent.get("CODIGO"))
@@ -465,15 +479,15 @@ class FiorilliPaymentConnector:
             source_record_ref=source_record_ref,
             external_id=f"{self._external_prefix()}:{year}:{key}:detalhe",
             agency_name=clean_text(parent.get("NOMEEMPRESA")),
-            payment_date=parse_brazilian_date(row.get("DATAE")),
+            payment_date=parse_brazilian_date(row.get("DATAE"), self.settings.timezone),
             amount=amount,
             phase="pago",
             document_number=f"{liquidation}/{installment}",
             commitment_number=commitment,
             commitment_external_id=self._commitment_external_id(year, parent),
             status="detalhe_empenho",
-            supplier_cnpj=self._row_cnpj(parent),
-            supplier_name=clean_text(row.get("FORNECEDOR")) or clean_text(parent.get("NOMEFOR")),
+            supplier_cnpj=parent_cnpj or detail_cnpj,
+            supplier_name=name,
         )
 
     def _raw_record(

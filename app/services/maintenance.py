@@ -17,6 +17,7 @@ from app.config import Settings, get_settings
 from app.database import write_session
 from app.models import Base, CrawlRun, CrawlRunStatus, JobLease
 from app.repositories.crawls import MAINTENANCE_LEASE, JobLeaseRepository
+from app.runtime_control import local_scheduler_log
 from app.services.scheduler_control import set_scheduler_paused
 
 COUNT_TABLE_LABELS: dict[str, str] = {
@@ -288,6 +289,7 @@ async def _clear_under_maintenance(session: AsyncSession, selected: Settings) ->
             settings=selected,
         )
         _truncate_scheduler_log(selected.document_storage_path.resolve().parent / "scheduler.log")
+        _truncate_scheduler_log(local_scheduler_log(selected.database_url))
         return removed
 
     result.files_removed = await run_blocking_maintenance(remove_files_and_log)

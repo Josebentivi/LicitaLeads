@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import gc
 import os
 import shutil
 import sys
@@ -18,13 +19,21 @@ import pytest
 from alembic import command
 from alembic.config import Config
 
+from app.testing_workspace import TemporaryWorkspace
+
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _ORIGINAL_ENVIRONMENT = os.environ.copy()
-_TEST_DIRECTORY = tempfile.TemporaryDirectory(
-    prefix="licitaleads-pytest-", ignore_cleanup_errors=True
-)
-_TEST_ROOT = Path(_TEST_DIRECTORY.name)
+_ORIGINAL_TEMPDIR = tempfile.tempdir
+_ORIGINAL_BYTECODE = sys.dont_write_bytecode
+_TEST_DIRECTORY = TemporaryWorkspace()
+_TEST_ROOT = _TEST_DIRECTORY.path
+_SCRATCH = _TEST_ROOT / "tmp"
+_SCRATCH.mkdir()
 _ISOLATED_ENVIRONMENT = {
+    "TEMP": str(_SCRATCH),
+    "TMP": str(_SCRATCH),
+    "TMPDIR": str(_SCRATCH),
+    "PYTEST_DEBUG_TEMPROOT": str(_SCRATCH),
     "LICITA_CONTROL_DIRECTORY": "",
     "LICITA_CONTROL_INSTANCE": "",
     "LICITA_CONTROL_ROLE": "",
@@ -51,6 +60,8 @@ _ISOLATED_ENVIRONMENT = {
     "RUN_LIVE_CONTRACT_TESTS": "false",
 }
 os.environ.update(_ISOLATED_ENVIRONMENT)
+# Python may have cached the system temp path before conftest was imported.
+tempfile.tempdir = str(_SCRATCH)
 sys.dont_write_bytecode = True
 (_TEST_ROOT / "documents").mkdir()
 (_TEST_ROOT / "raw").mkdir()
@@ -75,7 +86,18 @@ def _explicit_live_marker(expression: str) -> bool:
     return positive(tree)
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
+    # The tmpdir plugin reads this option during configuration and would clear
+    # an existing base. Hand it a fresh child even for a user-supplied parent.
+    root = _TEST_ROOT
+    if config.option.basetemp is not None:
+        parent = Path(config.option.basetemp)
+        parent.mkdir(parents=True, exist_ok=True)
+        cases = TemporaryWorkspace(parent=parent)
+        config.add_cleanup(cases.cleanup)
+        root = cases.path
+    config.option.basetemp = str(root / "cases")
     live = _ORIGINAL_ENVIRONMENT.get(
         "RUN_LIVE_CONTRACT_TESTS", ""
     ).lower() == "true" and _explicit_live_marker(config.getoption("markexpr"))
@@ -94,11 +116,17 @@ def pytest_unconfigure(config: pytest.Config) -> None:
     # Modules may hold pooled SQLite handles even when their per-test fixtures
     # used another database. Drain the global pool before removing its tree.
     database = sys.modules.get("app.database")
-    if database is not None:
-        asyncio.run(database.dispose_database())
-    _TEST_DIRECTORY.cleanup()
-    for key in _ISOLATED_ENVIRONMENT:
-        if key in _ORIGINAL_ENVIRONMENT:
-            os.environ[key] = _ORIGINAL_ENVIRONMENT[key]
-        else:
-            os.environ.pop(key, None)
+    try:
+        if database is not None:
+            asyncio.run(database.dispose_database())
+    finally:
+        tempfile.tempdir = _ORIGINAL_TEMPDIR
+        sys.dont_write_bytecode = _ORIGINAL_BYTECODE
+        for key in _ISOLATED_ENVIRONMENT:
+            if key in _ORIGINAL_ENVIRONMENT:
+                os.environ[key] = _ORIGINAL_ENVIRONMENT[key]
+            else:
+                os.environ.pop(key, None)
+        # sqlite3 connections can retain file handles in a cycle on Windows.
+        gc.collect()
+        _TEST_DIRECTORY.cleanup()

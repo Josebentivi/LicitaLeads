@@ -33,7 +33,7 @@ from app.connectors.tce_ma import SincContrataResource, SincContrataRow, TCEMACo
 from app.database import create_database_engine, create_session_factory
 from app.models import Base, CrawlRun, SourceRecord
 from app.models.enums import CrawlRunStatus, DataAvailability
-from app.services.event_detection.authority import nonaward_supplier
+from app.services.event_detection.authority import nonaward_status, nonaward_supplier
 from app.services.identifiers import is_valid_cnpj, normalize_cnpj
 from app.services.parallel import bounded_map
 
@@ -457,6 +457,7 @@ def _supplier_ids(result: ConnectorResult[Any] | None) -> list[str]:
             if to_int(row.item_number) == PILOT_ITEM
             and not row.is_cancelled
             and not nonaward_supplier(row.supplier_name)
+            and not nonaward_status(row.result_status)
             and (cnpj := _cnpj(row.supplier_cnpj))
         }
     )

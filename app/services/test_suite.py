@@ -7,11 +7,12 @@ import importlib.util
 import json
 import os
 import sys
-import tempfile
 import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+
+from app.testing_workspace import suite_directory
 
 
 def event_results(path: Path, redact: Any) -> tuple[list[Any], dict[str, int]]:
@@ -110,8 +111,7 @@ async def run_suite(service: Any, run_id: str) -> tuple[list[Any], dict[str, int
     service._partial_results = results
     service._suite_counts = counts
     deadline = time.monotonic() + service.settings.test_suite_timeout_seconds
-    with tempfile.TemporaryDirectory(prefix=f"licitalead-local-suite-{run_id[:8]}-") as name:
-        directory = Path(name)
+    async with suite_directory() as directory:
         environment = service._pytest_environment(directory)
 
         async def command(

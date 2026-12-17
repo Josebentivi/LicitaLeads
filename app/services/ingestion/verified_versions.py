@@ -43,6 +43,7 @@ def complete_operation(result: ConnectorResult[Any]) -> bool:
     # It is never promoted to EMPTY and never grants permission to retract facts.
     return result.is_complete or bool(
         result.availability is DataAvailability.NOT_PUBLISHED
+        and result.http_error_status is None
         and not result.partial
         and result.raw_records
         and not (result.pagination and result.pagination.truncated)
@@ -98,7 +99,12 @@ async def find_reusable(
         return None
     projection = (
         await session.execute(
-            select(Procurement.object_complement, Procurement.government_sphere)
+            select(
+                Procurement.object_complement,
+                Procurement.government_sphere,
+                ProcurementSource.source_record_id,
+                ProcurementSource.collected_at,
+            )
             .join(ProcurementSource, ProcurementSource.procurement_id == Procurement.id)
             .where(
                 ProcurementSource.source == connector.name,
@@ -106,7 +112,15 @@ async def find_reusable(
             )
         )
     ).one_or_none()
-    if projection is None:
+    # Every committed refresh advances the source link before certification,
+    # including partial/conflicting bundles that wrote only some children.
+    # A proof predating that transaction describes a different projection.
+    if (
+        projection is None
+        or projection.collected_at > proof.verified_at
+        or not proof.source_records
+        or str(projection.source_record_id) not in proof.source_records
+    ):
         return None
     header = published_scope_header(raw)
     if (header["object_complement"] and not (projection.object_complement or "").strip()) or (
@@ -139,6 +153,15 @@ async def record_verified(
         origin = getattr(raw, "source_update_field", None) or "last_source_update_at"
     if stamp is None or discovery_id is None:
         return
+    pncp_purchase = connector.name == "pncp" and mode == "procurements"
+    if pncp_purchase and any(
+        result.http_error_status is not None
+        or result.partial
+        or result.availability
+        in {DataAvailability.TEMPORARY_ERROR, DataAvailability.ACCESS_RESTRICTED}
+        for result in values.values()
+    ):
+        return
     newest = await session.scalar(
         select(VerifiedCollectionVersion.source_updated_at)
         .where(
@@ -154,10 +177,12 @@ async def record_verified(
     if newest is not None and stamp < newest:
         return
     operations = ["header"]
-    if connector.name == "pncp" and mode == "procurements" and origin == "dataAtualizacaoGlobal":
+    if pncp_purchase and origin == "dataAtualizacaoGlobal":
         if not PROCUREMENT_OPERATIONS.issubset(values):
             return
         items = values["items"]
+        if any(not isinstance(item.raw_payload.get("temResultado"), bool) for item in items.data):
+            return
         for key in PROCUREMENT_OPERATIONS:
             result = values[key]
             if (
@@ -165,10 +190,8 @@ async def record_verified(
                 and not result.data
                 and result.availability is DataAvailability.NOT_PUBLISHED
             ):
-                if (
-                    not result.partial
-                    and items.is_complete
-                    and all(item.raw_payload.get("temResultado") is False for item in items.data)
+                if items.is_complete and all(
+                    item.raw_payload.get("temResultado") is False for item in items.data
                 ):
                     continue
             if not complete_operation(result):

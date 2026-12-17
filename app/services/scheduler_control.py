@@ -142,23 +142,25 @@ def set_scheduler_paused(paused: bool, *, settings: Settings | None = None) -> N
     set_component_paused("all", paused, settings=settings)
 
 
+def scheduler_overview(settings: Settings) -> dict[str, object]:
+    """Read the controls and heartbeat shown on the dashboard."""
+    controls = control_state(settings)
+    age = scheduler_heartbeat_age(settings)
+    return {
+        "paused": controls["collections"],
+        "llm_paused": controls["llm"],
+        "enabled": settings.scheduler_enabled,
+        "heartbeat_age_seconds": age,
+        "alive": bool(settings.scheduler_enabled and age is not None and age <= 120),
+    }
+
+
 async def scheduler_status(
     session: AsyncSession,
     settings: Settings | None = None,
 ) -> dict[str, object]:
     """Return pause, configuration, heartbeat and newest scheduler lease."""
-
-    selected = settings or get_settings()
     last_activity = await session.scalar(
         select(func.max(JobLease.heartbeat_at)).where(JobLease.name.like("scheduler:%"))
     )
-    age = scheduler_heartbeat_age(selected)
-    alive = bool(selected.scheduler_enabled and age is not None and age <= 120)
-    return {
-        "paused": scheduler_paused(selected),
-        "llm_paused": component_paused("llm", selected),
-        "enabled": selected.scheduler_enabled,
-        "last_activity_at": last_activity,
-        "heartbeat_age_seconds": age,
-        "alive": alive,
-    }
+    return {**scheduler_overview(settings or get_settings()), "last_activity_at": last_activity}

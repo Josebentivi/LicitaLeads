@@ -27,6 +27,16 @@ nova por esse formulário. Erros mantêm os campos e o sucesso é confirmado na 
 Os formulários de coleta também reapresentam campos não secretos em erros 422.
 Veja [experiência do analista](experiencia_usuario.md).
 
+## Verificação do banco na abertura
+
+`GET /api/application/integrity` retorna a fase da instância, por exemplo
+`{"phase":"checking"}`, sem consultar o banco. A resposta não admite cache.
+Durante a leitura (`checking`) ou em caso de corrupção (`failed`), alteração
+externa (`changed`) ou falha operacional (`error`), os pedidos de gravação
+recebem HTTP 503. O encerramento local continua disponível. O estado `ready`
+indica a liberação das operações, respeitando as pausas e permissões usuais.
+O endpoint `/health` continua indicando a disponibilidade para consultas.
+
 ## Encerramento da aplicação
 
 O rodapé da sidebar abre `GET /application/shutdown`, com confirmação e alternativa
@@ -227,6 +237,12 @@ nacionais. A CLI `crawl-atas` também pode consultar nacionalmente.
 | `PATCH /api/leads/{id}` | Altera campos permitidos (`lead_status`, `assigned_to`, `reason_summary`, `recommended_action`) |
 | `POST /api/leads/{id}/generate-outreach` | Gera rascunho determinístico; **não envia** |
 
+A revisão e a edição de uma oportunidade histórica ou invalidada retornam
+`409`. Omitir `lead_status` no PATCH mantém o estado atual. O valor explícito
+`null` retorna `422`. Ao mudar para `approved`, `rejected` ou `needs_changes`,
+o PATCH registra a transição no histórico de revisões. Para informar também
+o revisor e as notas, use `POST /api/leads/{id}/review`.
+
 Filtros de `GET /api/leads`: `page`, `page_size`, `status` (lead_status),
 `minimum_score`, `event_type`, `deadline_status`, `has_contact`,
 `pending_review`, `created_from`, `created_to`.
@@ -355,7 +371,7 @@ As páginas não aparecem no Swagger (`include_in_schema=False`).
 | `/pagamentos`, `/pagamentos/portais` | Pagamentos, fontes municipais e importação de arquivos |
 | `/leads` | Lista com filtros de score, tipo de evento e revisão pendente |
 | `/leads/{id}` | Detalhe do lead, evidências e último rascunho |
-| `/crawls` e `/crawls/table` | Execuções por fonte, com fragmento HTMX repollado e retry por fonte |
+| `/crawls` e `/crawls/table` | Histórico de 25 execuções por página (`page`), com atualização HTMX e consulta individual por `run` |
 | `/crawls/{id}/cancel` | Encerra uma coleta ativa (form; redireciona de volta) |
 | `/crawls/{id}/retry-all` | Recria uma coleta terminal (falhou/parcial/cancelada) com os filtros originais; `409` se já houver coleta ativa para a fonte |
 | `/settings` | Visão pública das configurações, status do scheduler e zona de risco (reset) |
@@ -402,8 +418,20 @@ dos termos é registrada como `not_published`. Os cabeçalhos e termos coletados
 anteriormente fazem parte do histórico. Uma consulta posterior bem-sucedida
 atualiza a disponibilidade com sua própria evidência.
 
+Em `POST /api/payments/import`, o JSON pode ser uma lista de objetos ou um objeto
+com uma única lista na chave `payments`, `items` ou `pagamentos`. Uma lista vazia
+é válida. Formatos desconhecidos, listas ambíguas e mensagens de erro em `erro`
+ou `error` recebem HTTP 422. O importador e os conectores municipais interpretam
+datas sem fuso no horário configurado em `TIMEZONE` e respeitam o fuso explícito.
+
+Para vincular um pagamento ao contrato, a conciliação exige CNPJ válido do fornecedor,
+data de pagamento compatível com a vigência publicada e um único contrato candidato.
+O número de controle do contrato tem prioridade sobre o número do contrato, seguido
+pelo processo. Se as referências publicadas divergem, o pagamento fica para revisão.
+
 No detalhe do contrato, `payment_summary.payment_count` conta os registros vigentes
-da fase de pagamento vinculados ao contrato. `paid_value` e `balance` ficam nulos
+da fase de pagamento vinculados ao contrato. Anulações, cancelamentos e estornos
+permanecem no histórico e ficam fora do total. `paid_value` e `balance` ficam nulos
 quando a contagem é zero ou algum desses registros está sem valor. A situação
 `pago` exige pagamentos de valor positivo que atinjam o valor contratual de
 referência. Essa referência usa o primeiro valor publicado entre global, acumulado

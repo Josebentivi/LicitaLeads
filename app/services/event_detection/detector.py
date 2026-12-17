@@ -10,7 +10,11 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from app.models.enums import ProcurementEventType, ProcurementPhase
-from app.services.event_detection.authority import assertion_diagnostic
+from app.services.event_detection.authority import (
+    assertion_diagnostic,
+    document_award_role,
+    unconfirmed_award,
+)
 from app.services.identifiers import is_valid_cnpj, normalize_cnpj, normalize_company_name
 
 from .types import (
@@ -345,11 +349,16 @@ _DOCUMENT_PRIORITIES = {
 
 def _context(text: str, start: int, end: int, radius: int = 280) -> tuple[str, int]:
     left = max(0, text.rfind("\n", 0, max(0, start - radius)))
-    if left == -1:
-        left = max(0, start - radius)
     right_break = text.find("\n", min(len(text), end + radius))
     right = len(text) if right_break == -1 else right_break
-    return text[left:right].strip(), left
+    span = text[left:right]
+    return span.strip(), left + len(span) - len(span.lstrip())
+
+
+def _literal_evidence(evidence: DocumentEvidence, text: str, local_start: int) -> DocumentEvidence:
+    """Map a chunk-local citation to a half-open interval in the extracted document."""
+    start = (evidence.start_offset or 0) + local_start
+    return replace(evidence, text=text, start_offset=start, end_offset=start + len(text))
 
 
 def _document_base_confidence(document_type: str | None) -> float:
@@ -424,13 +433,6 @@ def _act_bounds(
     return left + len(span) - len(span.lstrip()), left + len(span.rstrip())
 
 
-def _act_span(
-    text: str, start: int, end: int, *, include_deadline: bool = False, locator: str | None = None
-) -> str:
-    left, right = _act_bounds(text, start, end, include_deadline=include_deadline, locator=locator)
-    return text[left:right]
-
-
 # A supplied citation can establish a proposal registration without promoting
 # every mention of a registration in a full document to a new rules event.
 _LITERAL_PROOF_PATTERNS = (
@@ -445,12 +447,16 @@ _LITERAL_PROOF_PATTERNS = (
 )
 
 
-def _credible_act(act: str, matched: str, title: str | None) -> bool:
+def _credible_act(kind: EventType, act: str, matched: str, title: str | None) -> bool:
     prefix = act[: act.find(matched)].rstrip()
     return not (
         _RULE_LANGUAGE.search(act)
         or _NEGATED_EVENT.search(prefix + " ")
         or assertion_diagnostic(act, title)
+        or (
+            kind in {EventType.WINNER_DECLARED, EventType.ADJUDICATED, EventType.HOMOLOGATED}
+            and unconfirmed_award(act)
+        )
     )
 
 
@@ -486,7 +492,7 @@ def event_literal_act(
                 text, match.start(), match.end(), include_deadline=include_deadline, locator=locator
             )
             act = text[start:end]
-            if _credible_act(act, match.group(), title) and (
+            if _credible_act(kind, act, match.group(), title) and (
                 company is None or associate_act_company(kind, act, (company,))[0] == company
             ):
                 acts.add(EventLiteralAct(act, start, end))
@@ -706,7 +712,10 @@ class ParticipantDetector:
             if reference == "invalidated":
                 continue
             context, context_start = _context(evidence.text, match.start(), match.end(), 180)
-            act = _act_span(evidence.text, match.start(), match.end(), locator=evidence.locator)
+            act_start, act_end = _act_bounds(
+                evidence.text, match.start(), match.end(), locator=evidence.locator
+            )
+            act = evidence.text[act_start:act_end]
             folded = _fold(act)
             if reference != "confirmed" and not re.search(
                 r"\b(licitante|participante|empresa|fornecedor|vencedor|adjudicad|inabilitad|desclassificad)\b",
@@ -740,25 +749,24 @@ class ParticipantDetector:
             role = ParticipationRole.PARTICIPANT
             status = None
             if not ambiguous:
-                if "vencedor" in folded:
-                    role = ParticipationRole.WINNER
-                elif "adjudicad" in folded:
-                    role = ParticipationRole.AWARDED
                 if "inabilitad" in folded:
                     status = "ineligible"
                 elif "desclassificad" in folded:
                     status = "disqualified"
+                else:
+                    role = (
+                        document_award_role(
+                            evidence.text[act_start : match.start()],
+                            evidence.text[match.end() : act_end],
+                        )
+                        or ParticipationRole.PARTICIPANT
+                    )
             item = _extract_item(act)
             key = (cnpj, role.value, item)
             if key in seen:
                 continue
             seen.add(key)
-            local_evidence = replace(
-                evidence,
-                text=context,
-                start_offset=context_start,
-                end_offset=context_start + len(context),
-            )
+            local_evidence = _literal_evidence(evidence, context, context_start)
             candidates.append(
                 DetectedParticipant(
                     company_name=name,
@@ -831,7 +839,7 @@ class EventDetector:
                 act = evidence.text[act_start:act_end]
                 context, start = _context(evidence.text, match.start(), match.end())
                 if (
-                    not _credible_act(act, match.group(), evidence.document_title)
+                    not _credible_act(event_type, act, match.group(), evidence.document_title)
                     or assertion_diagnostic(context, evidence.document_title) == "status_legend"
                 ):
                     continue
@@ -861,12 +869,7 @@ class EventDetector:
                     confidence -= 0.08
                 confidence = max(0.0, round(confidence, 2))
                 requires_review = ambiguous or confidence < 0.75 or company is None
-                local_evidence = replace(
-                    evidence,
-                    text=context,
-                    start_offset=start,
-                    end_offset=start + len(context),
-                )
+                local_evidence = _literal_evidence(evidence, context, start)
                 detected.append(
                     DetectedEvent(
                         event_type=event_type,

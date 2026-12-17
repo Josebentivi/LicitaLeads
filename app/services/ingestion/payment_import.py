@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings, get_settings
 from app.connectors.base import RawPayment
+from app.connectors.municipal_payments.base import parse_brazilian_date
 from app.database import async_session_factory
 from app.models import DataAvailability, SourceRecord
 from app.services.identifiers import is_valid_cnpj, normalize_cnpj
@@ -61,6 +62,12 @@ _ALIASES = {
         "numero_controle_pncp_contrato",
         "numero_controle_contrato_pncp",
         "numerocontrolepncpcontrato",
+    ),
+    "procurement_control_number": (
+        "procurement_control_number",
+        "numero_controle_pncp_compra",
+        "numero_controle_compra_pncp",
+        "numerocontrolepncpcompra",
     ),
     "external_id": ("external_id", "id_pagamento", "identificador_oficial"),
     "source_updated_at": ("source_updated_at", "data_atualizacao", "ultima_atualizacao"),
@@ -108,22 +115,6 @@ def _amount(value: str | None) -> Decimal | None:
         return Decimal(text)
     except InvalidOperation:
         return None
-
-
-def _date(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    value = value.strip()
-    for pattern in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
-        try:
-            return datetime.strptime(value, pattern).replace(tzinfo=UTC)
-        except ValueError:
-            continue
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    return parsed.replace(tzinfo=parsed.tzinfo or UTC).astimezone(UTC)
 
 
 class PaymentImportService:
@@ -236,7 +227,13 @@ class PaymentImportService:
             except ValueError as exc:
                 raise PaymentImportErrorList("JSON invalido") from exc
             if isinstance(payload, dict):
-                payload = payload.get("payments", payload.get("items", []))
+                keys = [key for key in ("payments", "items", "pagamentos") if key in payload]
+                if len(keys) != 1 or payload.get("error") or payload.get("erro"):
+                    raise PaymentImportErrorList(
+                        "JSON deve conter uma única lista de pagamentos em "
+                        "'payments', 'items' ou 'pagamentos', sem indicação de erro"
+                    )
+                payload = payload[keys[0]]
             if not isinstance(payload, list):
                 raise PaymentImportErrorList("JSON deve conter uma lista de pagamentos")
             if any(not isinstance(row, dict) for row in payload):
@@ -265,12 +262,12 @@ class PaymentImportService:
         if cnpj is None and not supplier_name:
             return None, PaymentImportError(index, "informe CNPJ valido ou nome do fornecedor")
         amount = _amount(_pick(row, "amount"))
-        if amount is None:
+        if amount is None or not amount.is_finite():
             return None, PaymentImportError(index, "valor invalido ou ausente")
         agency_cnpj = normalize_cnpj(_pick(row, "agency_cnpj"))
         if agency_cnpj and not is_valid_cnpj(agency_cnpj):
             return None, PaymentImportError(index, "CNPJ do orgao invalido")
-        date = _date(_pick(row, "payment_date"))
+        date = parse_brazilian_date(_pick(row, "payment_date"), self.settings.timezone)
         external_seed = json.dumps(row, sort_keys=True, ensure_ascii=False, default=str)
         external_id = hashlib.sha256(f"{source_name}:{external_seed}".encode()).hexdigest()[:32]
         official_id = _pick(row, "external_id")
@@ -282,7 +279,9 @@ class PaymentImportService:
             RawPayment(
                 source="manual",
                 observed_at=datetime.now(UTC),
-                source_updated_at=_date(_pick(row, "source_updated_at")),
+                source_updated_at=parse_brazilian_date(
+                    _pick(row, "source_updated_at"), self.settings.timezone
+                ),
                 source_update_field=next(
                     (name for name in _ALIASES["source_updated_at"] if row.get(name)), None
                 ),
@@ -291,6 +290,7 @@ class PaymentImportService:
                 external_id=external_id,
                 contract_number=_pick(row, "contract_number"),
                 contract_control_number=_pick(row, "contract_control_number"),
+                procurement_control_number=_pick(row, "procurement_control_number"),
                 agency_name=_pick(row, "agency_name"),
                 agency_cnpj=agency_cnpj,
                 process_number=_pick(row, "process_number"),

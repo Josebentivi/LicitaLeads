@@ -143,7 +143,7 @@ async def inspect_links(db, entity, kind, *, apply, report, settings):
         ]
     elif kind == "price_registry":
         pairs = [("linked_pncp_control_number", "procurement_id", Procurement)]
-    elif kind == "payment":
+    elif kind == "payment" and is_valid_cnpj(entity.supplier_cnpj):
         pairs = [("procurement_control_number", "procurement_id", Procurement)]
     for identity, target, model in pairs:
         value = getattr(entity, identity)
@@ -189,6 +189,9 @@ async def inspect_links(db, entity, kind, *, apply, report, settings):
             source=entity.source,
             external_id=entity.external_id,
             contract_control_number=entity.contract_control_number,
+            contract_number=entity.contract_number,
+            process_number=entity.process_number,
+            procurement_control_number=entity.procurement_control_number,
             agency_cnpj=entity.agency_cnpj,
             supplier_cnpj=entity.supplier_cnpj,
             payment_date=entity.payment_date,

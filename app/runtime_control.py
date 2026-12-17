@@ -56,6 +56,18 @@ def database_key(url: str) -> str:
     return hashlib.sha256(url.replace("+aiosqlite", "").encode()).hexdigest()
 
 
+def local_application_dir() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME")
+    if base:
+        return Path(base) / "LicitaLeads"
+    return Path.home() / ".local" / "share" / "licitaleads"
+
+
+def local_scheduler_log(database_url: str) -> Path:
+    """Keep the live log off synced drives and separate each database's history."""
+    return local_application_dir() / "logs" / database_key(database_url) / "scheduler.log"
+
+
 class RuntimeChannel:
     def __init__(self, directory: Path, instance: str):
         self.directory, self.instance = directory, instance

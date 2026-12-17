@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -46,7 +47,7 @@ from app.services.ingestion.collection_batches import (
     latest_limited_batch,
     row_identity,
 )
-from app.services.ingestion.field_updates import install_audit
+from app.services.ingestion.field_updates import AuditTracker, install_audit
 from app.services.ingestion.pipeline import stable_fingerprint
 
 
@@ -229,6 +230,7 @@ class PaymentIngestionService:
         run_id: UUID | None = None,
         resume_automatically: bool = False,
     ) -> PaymentIngestionSummary:
+        filters = {**filters, "resume_automatically": resume_automatically}
         async with self.ingestion_lease():
             lease = self._lease_context.get()
             assert lease is not None
@@ -276,6 +278,13 @@ class PaymentIngestionService:
                     await coordinator.attach(self.connector)
                 source = filters["source"]
                 result = await coordinator.pending_result(source, RawPayment)
+                if result is not None and batch_id and filters.get("mode") == "payments":
+                    # The saved prefix can contain pending rows AND a failed next page.
+                    # On explicit retry, replay cached pages and retry the missing response.
+                    async with self.session_factory() as session:
+                        batch = await session.get_one(CollectionBatch, batch_id)
+                        if batch.cursors.get(source, {}).get("failed"):
+                            result = None
                 if result is None:
                     result = await fetch()
                     async with self.session_factory() as session, session.begin():
@@ -316,7 +325,7 @@ class PaymentIngestionService:
                     summary.can_continue = True
                     summary.diagnostic = (
                         summary.diagnostic + "; " if summary.diagnostic else ""
-                    ) + f"limite atingido: {len(records) - len(selected)} registro(s) pendentes"
+                    ) + f"limite atingido: {len(records) - limit} registro(s) pendentes"
                 if not result.is_complete or summary.can_continue:
                     status = CrawlRunStatus.PARTIAL
                 if result.availability not in {DataAvailability.AVAILABLE, DataAvailability.EMPTY}:
@@ -343,8 +352,7 @@ class PaymentIngestionService:
                             summary.payments_unchanged = run.records_unchanged or 0
                             summary.payments_stale_ignored = run.records_stale_ignored or 0
                             summary.payments_conflicted = run.records_conflicted or 0
-                            if coordinator.batch_id is None:
-                                coordinator.batch_id = run.batch_id
+                            # A rejected automatic admission never owned the earlier batch.
                             if coordinator.batch_id is not None:
                                 await coordinator.finish_in_session(session, status)
                                 batch = await session.get_one(CollectionBatch, coordinator.batch_id)
@@ -354,8 +362,14 @@ class PaymentIngestionService:
                                     "failed",
                                     "suspended",
                                 }
-                                if batch.status == "limited" and status is CrawlRunStatus.COMPLETED:
+                                if (
+                                    batch.status in {"limited", "failed"}
+                                    and status is CrawlRunStatus.COMPLETED
+                                ):
                                     status = CrawlRunStatus.PARTIAL
+                                    summary.diagnostic = summary.diagnostic or (
+                                        "O lote ainda contém páginas ou registros pendentes."
+                                    )
                             run.status, run.finished_at = status, datetime.now(UTC)
                             run.records_created, run.records_updated = (
                                 summary.payments_created,
@@ -614,6 +628,12 @@ class PaymentIngestionService:
     ) -> tuple[bool | None, bool]:
         raw_document = normalize_cnpj(raw.supplier_cnpj)
         cnpj = raw_document if is_valid_cnpj(raw_document) else None
+        if (
+            raw.source.startswith("municipal:")
+            and not cnpj
+            and not (raw.supplier_name or "").strip()
+        ):
+            raise ValueError("Pagamento municipal sem CNPJ válido ou nome do fornecedor")
         fingerprint = stable_fingerprint("payment", raw.source, raw.external_id)
         identity = None
         role = raw.federal_beneficiary_role
@@ -874,130 +894,124 @@ class PaymentIngestionService:
     async def _match_contract(
         self, session: AsyncSession, raw: RawPayment, cnpj: str | None
     ) -> tuple[Contract | None, Decimal | None, str, bool]:
-        """Match only an unambiguous contract and a proven supplier."""
-
-        agency_cnpj = normalize_cnpj(raw.agency_cnpj)
-        if raw.contract_control_number:
-            if not cnpj:
-                return None, None, "official contract identifier without supplier CNPJ", False
-            matches = list(
-                (
-                    await session.scalars(
-                        select(Contract)
-                        .where(
-                            Contract.pncp_control_number == raw.contract_control_number,
-                            Contract.supplier_cnpj == cnpj,
-                        )
-                        .limit(2)
-                    )
-                ).all()
-            )
-            if len(matches) != 1 or (
-                agency_cnpj and normalize_cnpj(matches[0].agency_cnpj) != agency_cnpj
-            ):
-                return (
-                    None,
-                    None,
-                    "official contract identifier/supplier/agency mismatch",
-                    len(matches) > 1,
-                )
-            if (
-                raw.procurement_control_number
-                and matches[0].procurement_control_number
-                and raw.procurement_control_number != matches[0].procurement_control_number
-            ):
-                return None, None, "official contract and procurement identifiers contradict", False
-            if raw.payment_date is None:
-                return (
-                    None,
-                    None,
-                    "official contract identifier without proven payment date; manual review required",
-                    False,
-                )
-            if not self._contract_covers_payment(matches[0], raw.payment_date):
-                return None, None, "payment date is outside contract validity", False
-            return matches[0], Decimal("1"), "pncp_contract_control+supplier+agency+validity", False
-        contract_date_missing = bool(raw.contract_number and cnpj and raw.payment_date is None)
-        if raw.contract_number and cnpj and raw.payment_date is not None:
-            base = select(Contract).where(
-                Contract.contract_number == raw.contract_number,
-                Contract.supplier_cnpj == cnpj,
-            )
-            if agency_cnpj:
-                base = base.where(Contract.agency_cnpj == agency_cnpj)
-            # Count only contracts valid on the documented payment day.  A limit
-            # before this filter can hide a second valid contract and turn an
-            # ambiguous match into an apparently exact one.
-            day_start = datetime.combine(raw.payment_date.date(), datetime.min.time(), tzinfo=UTC)
-            day_end = datetime.combine(raw.payment_date.date(), datetime.max.time(), tzinfo=UTC)
-            base = base.where(
-                or_(Contract.valid_from.is_(None), Contract.valid_from <= day_end),
-                or_(Contract.valid_until.is_(None), Contract.valid_until >= day_start),
-            )
-            candidates = list((await session.scalars(base.limit(2))).all())
-            if not candidates:
-                return (
-                    None,
-                    None,
-                    "contract number found but supplier/year does not match",
-                    False,
-                )
-            valid = [
-                contract
-                for contract in candidates
-                if self._contract_covers_payment(contract, raw.payment_date)
-            ]
-            if len(valid) == 1:
-                return (
-                    valid[0],
-                    Decimal("0.99"),
-                    "contract_number+validity+agency+supplier",
-                    False,
-                )
-            if len(valid) > 1:
-                return None, None, "multiple valid contracts share number/agency/supplier", True
-            return None, None, "payment date is outside contract validity", False
-        if raw.contract_number and not cnpj:
-            return (
-                None,
-                None,
-                "contract number without supplier CNPJ; manual review required",
-                False,
-            )
-        if raw.process_number and cnpj:
-            base = select(Contract).where(
-                Contract.process_number == raw.process_number,
-                Contract.supplier_cnpj == cnpj,
-            )
-            if agency_cnpj:
-                base = base.where(Contract.agency_cnpj == agency_cnpj)
-            matches = list((await session.scalars(base.limit(2))).all())
-            if len(matches) == 1:
-                return matches[0], Decimal("0.85"), "process+supplier", False
-            if len(matches) > 1:
-                return None, None, "multiple contracts share process/supplier", True
-        if contract_date_missing:
-            return (
-                None,
-                None,
-                "contract number without proven payment date; manual review required",
-                False,
-            )
-        return None, None, "no exact contract match", False
+        return await self._find_contract(session, raw, cnpj, self.settings.timezone)
 
     @staticmethod
-    def _contract_covers_payment(contract: Contract, payment_date: datetime) -> bool:
-        payment_day = payment_date.date()
-        if contract.valid_from is not None and payment_day < contract.valid_from.date():
-            return False
-        if contract.valid_until is not None and payment_day > contract.valid_until.date():
-            return False
-        return True
+    async def _find_contract(
+        session: AsyncSession, raw: RawPayment | Payment, cnpj: str | None, timezone: str
+    ) -> tuple[Contract | None, Decimal | None, str, bool]:
+        """Match only an unambiguous contract and a proven supplier."""
+
+        if not (raw.contract_control_number or raw.contract_number or raw.process_number):
+            return None, None, "no exact contract match", False
+        if not is_valid_cnpj(cnpj):
+            return None, None, "missing supplier CNPJ; manual review required", False
+        if raw.payment_date is None:
+            return None, None, "missing payment date; manual review required", False
+
+        # A process number must never rescue a missing or contradictory contract.
+        base = select(Contract).where(Contract.supplier_cnpj == cnpj)
+        if raw.contract_control_number:
+            base = base.where(Contract.pncp_control_number == raw.contract_control_number)
+            confidence, reason = Decimal("1"), "pncp_contract_control+supplier+agency+validity"
+        elif raw.contract_number:
+            base = base.where(Contract.contract_number == raw.contract_number)
+            confidence, reason = Decimal("0.99"), "contract_number+validity+agency+supplier"
+        else:
+            base = base.where(Contract.process_number == raw.process_number)
+            confidence, reason = Decimal("0.85"), "process+supplier"
+        agency_cnpj = normalize_cnpj(raw.agency_cnpj)
+        if agency_cnpj:
+            base = base.where(Contract.agency_cnpj == agency_cnpj)
+
+        # Filter by the civil day before limiting, so that a second valid
+        # candidate cannot be hidden behind expired contracts.
+        zone = ZoneInfo(timezone)
+        paid_at = raw.payment_date
+        day = paid_at.astimezone(zone).date() if paid_at.tzinfo else paid_at.date()
+        day_start = datetime.combine(day, datetime.min.time(), tzinfo=zone)
+        day_end = datetime.combine(day, datetime.max.time(), tzinfo=zone)
+        base = base.where(
+            or_(Contract.valid_from.is_(None), Contract.valid_from <= day_end),
+            or_(Contract.valid_until.is_(None), Contract.valid_until >= day_start),
+        )
+        matches = (await session.scalars(base.limit(2))).all()
+        if not matches:
+            return None, None, "no exact contract match within validity", False
+        if len(matches) > 1:
+            return None, None, "multiple valid contracts match the payment", True
+
+        contract = matches[0]
+        for name in ("contract_number", "process_number", "procurement_control_number"):
+            supplied, published = getattr(raw, name), getattr(contract, name)
+            if supplied and published and supplied != published:
+                return None, None, f"payment and contract disagree on {name}", False
+        return contract, confidence, reason, False
+
+    @staticmethod
+    def contract_identity(contract: Contract) -> tuple[Any, ...]:
+        """Only accepted changes to matching fields can invalidate previous links."""
+        return (
+            contract.pncp_control_number,
+            contract.supplier_cnpj,
+            contract.agency_cnpj,
+            contract.contract_number,
+            contract.process_number,
+            contract.procurement_control_number,
+            contract.valid_from,
+            contract.valid_until,
+        )
+
+    @classmethod
+    async def revalidate_contract_payments(
+        cls, session: AsyncSession, contract: Contract, tracker: AuditTracker, timezone: str
+    ) -> None:
+        """Retire an invalid association without rewriting the original payment evidence."""
+        payments = await session.scalars(
+            select(Payment).where(Payment.contract_id == contract.id).with_for_update()
+        )
+        for payment in payments:
+            matched, _, _, ambiguous = await cls._find_contract(
+                session, payment, normalize_cnpj(payment.supplier_cnpj), timezone
+            )
+            if matched is not None and matched.id == contract.id:
+                continue
+            # The contract response is not an observation of the payment's source fields.
+            tracker.register(payment, None)
+            payment.contract_id = None
+            payment.match_confidence = None
+            payment.match_status = "procurement_linked" if payment.procurement_id else "unlinked"
+            if ambiguous:
+                payment.match_status = "ambiguous"
+            payment.match_reason = (
+                "O contrato foi alterado na fonte. Revise o vínculo do pagamento."
+            )
+            payment.requires_manual_review = True
+            if tracker.source_record_id:
+                fingerprint = stable_fingerprint(
+                    "contract_link_review", contract.id, payment.id, tracker.source_record_id
+                )
+                if not await session.scalar(
+                    select(FieldObservation.id).where(FieldObservation.fingerprint == fingerprint)
+                ):
+                    session.add(
+                        FieldObservation(
+                            entity_type="payment",
+                            entity_id=payment.id,
+                            field_name="contract_id",
+                            value={"previous": str(contract.id), "reason": payment.match_reason},
+                            value_status=FieldValueStatus.REQUIRES_MANUAL_REVIEW,
+                            source=tracker.raw.source,
+                            source_record_id=tracker.source_record_id,
+                            collected_at=tracker.observed_at,
+                            fingerprint=fingerprint,
+                        )
+                    )
 
     async def _match_procurement(
         self, session: AsyncSession, raw: RawPayment
     ) -> Procurement | None:
-        if raw.procurement_control_number:
+        if raw.procurement_control_number and is_valid_cnpj(raw.supplier_cnpj):
             return await session.scalar(
                 select(Procurement).where(
                     Procurement.pncp_control_number == raw.procurement_control_number

@@ -5,11 +5,12 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
+from functools import cache
 from urllib.parse import parse_qsl, urlsplit
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, exists, false, func, literal, or_, select
+from sqlalchemy import and_, bindparam, exists, false, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, selectinload
 from sqlalchemy.sql.elements import ColumnElement
@@ -32,6 +33,7 @@ from app.models import (
     ProcurementSource,
     SourceRecord,
 )
+from app.models.base import UTCDateTime
 from app.repositories.current_evidence import evidence_current
 from app.services.deadlines.response import (
     OFFICIAL_RESPONSE_EVENT_TYPES,
@@ -45,9 +47,11 @@ from app.services.participation_integrity import deadline_current, fact_current,
 from app.services.procurement_status import CANCELLED_TOKENS, SUSPENDED_TOKENS
 
 ACTIONABLE_STATUSES = (LeadStatus.NEW, LeadStatus.PENDING_REVIEW, LeadStatus.NEEDS_CHANGES)
+_CLOSED_STATUSES = (LeadStatus.REJECTED, LeadStatus.ARCHIVED)
+_Instant = datetime | ColumnElement[datetime]
 
 
-def _response_was_interrupted(now: datetime):
+def _response_was_interrupted(now: _Instant):
     later = aliased(ProcurementEvent)
     later_scope = aliased(FieldObservation)
     opening_scope = aliased(FieldObservation)
@@ -173,7 +177,7 @@ def _response_was_interrupted(now: datetime):
     )
 
 
-def _response_was_superseded(now: datetime):
+def _response_was_superseded(now: _Instant):
     replacement = aliased(Deadline)
     replacement_act = aliased(ProcurementEvent)
     original_scope = aliased(FieldObservation)
@@ -248,7 +252,7 @@ async def legacy_official_response_deadline_ids(session: AsyncSession, deadline_
     )
 
 
-def _official_response_deadline_valid(now: datetime) -> ColumnElement[bool]:
+def _official_response_deadline_valid(now: _Instant) -> ColumnElement[bool]:
     status = func.lower(func.coalesce(Procurement.status, ""))
     closed = or_(
         *(status.contains(token) for token in CANCELLED_TOKENS + SUSPENDED_TOKENS),
@@ -295,7 +299,7 @@ def _official_response_deadline_valid(now: datetime) -> ColumnElement[bool]:
     )
 
 
-def deadline_usable(now: datetime) -> ColumnElement[bool]:
+def deadline_usable(now: _Instant) -> ColumnElement[bool]:
     """Only active evidence and unsuperseded official windows can drive time-based decisions."""
     return and_(
         deadline_current(),
@@ -306,12 +310,18 @@ def deadline_usable(now: datetime) -> ColumnElement[bool]:
     )
 
 
-def _open_official_response_deadline(now: datetime):
+def _in_response_window(now: _Instant):
     return and_(
-        deadline_current(),
         Deadline.deadline_type.in_(OFFICIAL_RESPONSE_EVENT_TYPES),
         Deadline.trigger_at <= now,
         Deadline.explicit_deadline_at >= now,
+    )
+
+
+def _open_official_response_deadline(now: datetime):
+    return and_(
+        deadline_current(),
+        _in_response_window(now),
         _official_response_deadline_valid(now),
     )
 
@@ -333,13 +343,108 @@ def _lead_deadline_at():
     )
 
 
+def _matches_lead(deadline):
+    return and_(
+        deadline.company_id == Lead.company_id,
+        deadline.event_id == Lead.triggering_event_id,
+        deadline.procurement_id == Lead.procurement_id,
+    )
+
+
 def _open_response_for_lead(now: datetime):
     return and_(
-        Deadline.company_id == Lead.company_id,
-        Deadline.event_id == Lead.triggering_event_id,
-        Deadline.procurement_id == Lead.procurement_id,
+        _matches_lead(Deadline),
         _open_official_response_deadline(now),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class AgendaCounts:
+    total: int
+    new: int
+    pending_review: int
+    needs_changes: int
+    open_responses: int
+    due_72h: int
+    due_24h: int
+    overdue: int
+
+    @property
+    def actionable(self) -> int:
+        return self.new + self.pending_review + self.needs_changes
+
+
+@cache
+def _agenda_counts_query():
+    """Reuse the SQL structure only. Every request binds its own UTC boundaries."""
+    now = bindparam("as_of", type_=UTCDateTime())
+    day = bindparam("day_end", type_=UTCDateTime())
+    horizon = bindparam("horizon", type_=UTCDateTime())
+    usable = (
+        select(
+            Deadline.id,
+            Deadline.company_id,
+            Deadline.event_id,
+            Deadline.procurement_id,
+            func.coalesce(Deadline.explicit_deadline_at, Deadline.estimated_deadline_at).label(
+                "due"
+            ),
+            _in_response_window(now).label("in_window"),
+        )
+        .where(deadline_usable(now))
+        .cte("usable_deadlines")
+    )
+
+    # A deadline can have no lead or several leads. Count it once in the archive,
+    # but count each matching opportunity in the agenda, just like /leads.
+    def deadline_count(condition):
+        return (
+            select(func.count())
+            .select_from(usable)
+            .where(condition)
+            .correlate(None)
+            .scalar_subquery()
+        )
+
+    return (
+        select(
+            func.count().label("total"),
+            func.count().filter(Lead.lead_status == LeadStatus.NEW).label("new"),
+            func.count()
+            .filter(Lead.lead_status == LeadStatus.PENDING_REVIEW)
+            .label("pending_review"),
+            func.count()
+            .filter(Lead.lead_status == LeadStatus.NEEDS_CHANGES)
+            .label("needs_changes"),
+            func.count()
+            .filter(
+                Lead.lead_status.not_in(_CLOSED_STATUSES),
+                usable.c.in_window,
+                _matches_lead(usable.c),
+            )
+            .label("open_responses"),
+            func.count()
+            .filter(Lead.lead_status.in_(ACTIONABLE_STATUSES), usable.c.due.between(now, horizon))
+            .label("due_72h"),
+            deadline_count(usable.c.due.between(now, day)).label("due_24h"),
+            deadline_count(usable.c.due < now).label("overdue"),
+        )
+        .select_from(Lead)
+        .outerjoin(usable, usable.c.id == Lead.deadline_id)
+        .where(lead_current())
+    )
+
+
+async def agenda_counts(session: AsyncSession, *, now: datetime) -> AgendaCounts:
+    result = await session.execute(
+        _agenda_counts_query(),
+        {
+            "as_of": now,
+            "day_end": now + timedelta(hours=24),
+            "horizon": now + timedelta(hours=72),
+        },
+    )
+    return AgendaCounts(**result.mappings().one())
 
 
 def safe_list_url(value: str | None, *, path: str = "/leads") -> str:
@@ -479,7 +584,7 @@ def _filtered_opportunities(filters: OpportunityFilters, now: datetime):
         )
     if filters.due == "open":
         statement = statement.where(
-            Lead.lead_status.not_in((LeadStatus.REJECTED, LeadStatus.ARCHIVED)),
+            Lead.lead_status.not_in(_CLOSED_STATUSES),
             Lead.deadline.has(_open_response_for_lead(now)),
         )
     elif filters.due:

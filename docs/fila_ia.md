@@ -93,7 +93,13 @@ de trecho não significa que todo o documento foi analisado.
 
 O provedor usa Structured Outputs com esquema estrito. O validador local continua
 verificando citações, identidade e relação entre empresa e ato. Minutas, legendas,
-regras futuras e alegações não comprovam atos praticados. Todas as citações usadas
+regras futuras e alegações não comprovam atos praticados. A fila verifica cada
+citação no corpo de um único trecho antes de guardar a resposta e também ao
+reutilizá-la. O título e os rótulos de página não comprovam uma citação.
+Data e horário precisam pertencer ao mesmo ato citado. Uma evidência inválida
+falha apenas na tarefa afetada, com código `evidence_rejected`. A fila mantém
+a contabilização do uso e deixa de reutilizar a resposta rejeitada.
+Todas as citações usadas
 em fatos validados ficam vinculadas às evidências. Conteúdo, localização, contexto
 e versões do seletor, prompt e validador participam do reaproveitamento.
 

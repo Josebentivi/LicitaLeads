@@ -10,6 +10,7 @@ import platform
 import re
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -23,7 +24,7 @@ def code_identity(root: Path) -> dict[str, Any]:
             paths.update(
                 p
                 for p in folder.rglob("*")
-                if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
+                if "__pycache__" not in p.parts and p.suffix != ".pyc" and p.is_file()
             )
     paths.update(
         root / name
@@ -38,16 +39,21 @@ def code_identity(root: Path) -> dict[str, Any]:
         )
         if (root / name).is_file()
     )
-    manifest = [
-        {
-            "path": p.relative_to(root).as_posix(),
-            "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
-        }
-        for p in sorted(paths)
-    ]
+
+    def observe(p: Path) -> tuple[str, str, int]:
+        return (
+            p.relative_to(root).as_posix(),
+            hashlib.sha256(p.read_bytes()).hexdigest(),
+            p.stat().st_mtime_ns,
+        )
+
+    # Preserve manifest order and recompute every digest, including on synced drives.
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        inspected = list(workers.map(observe, sorted(paths)))
+    manifest = [{"path": path, "sha256": digest} for path, digest, _ in inspected]
     # Content identity remains stable across checkouts. A separate observation
     # detects edits during a run even when the original content is restored.
-    observations = [(p.relative_to(root).as_posix(), p.stat().st_mtime_ns) for p in sorted(paths)]
+    observations = [(path, mtime) for path, _, mtime in inspected]
     packages: dict[str, str | None] = {}
     for name in (
         "pytest",

@@ -34,6 +34,19 @@ def test_alembic_upgrade_head_creates_integrity_columns(tmp_path: Path) -> None:
             row[1]: row[2] for row in connection.execute("PRAGMA index_list(payments)")
         }
         revision = connection.execute("SELECT version_num FROM alembic_version").fetchone()[0]
+        assert [
+            r[2]
+            for r in connection.execute("PRAGMA index_info(ix_field_changes_decision_recorded)")
+        ] == ["decision", "recorded_at"]
+        assert [
+            r[2] for r in connection.execute("PRAGMA index_info(ix_source_records_latest)")
+        ] == ["collected_at", "http_status", "availability"]
+        assert [
+            r[2] for r in connection.execute("PRAGMA index_info(ix_documents_active_status)")
+        ] == ["is_active", "extraction_status"]
+        assert [
+            r[2] for r in connection.execute("PRAGMA index_info(ix_procurements_created_at)")
+        ] == ["created_at"]
         participant_sql = connection.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='participants'"
         ).fetchone()[0]
@@ -96,7 +109,7 @@ def test_alembic_upgrade_head_creates_integrity_columns(tmp_path: Path) -> None:
     } <= item_columns
     assert tracking_columns["cnpj"][5] == 1
     assert tracking_columns["active"][3] == 1
-    assert revision == "0035_federal_legacy_lookup"
+    assert revision == "0037_dashboard_indexes"
 
 
 def test_upgrade_legacy_schema_keeps_raw_sentinel_and_unknown_completeness(tmp_path):

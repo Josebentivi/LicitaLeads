@@ -15,7 +15,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import RedirectResponse, StreamingResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BeforeValidator
 from sqlalchemy import false, func, or_, select, text
@@ -23,6 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
+from app.api.lead_review import record_review, require_current_lead
 from app.api.routes.crawls import (
     cancel_crawl,
     continue_crawl_endpoint,
@@ -50,8 +51,6 @@ from app.models import (
     FieldChange,
     FieldObservation,
     Lead,
-    LeadReview,
-    LeadStatus,
     Participant,
     Payment,
     PriceRegistry,
@@ -166,6 +165,7 @@ from app.services.maintenance import (
 from app.services.opportunity_workspace import (
     ACTIONABLE_STATUSES,
     OpportunityFilters,
+    agenda_counts,
     deadline_indication,
     deadline_usable,
     legacy_official_response_deadline_ids,
@@ -198,7 +198,11 @@ from app.services.procurement_search import (
 from app.services.public_source_links import origin_platform_url as _origin_platform_url
 from app.services.public_source_links import procurement_source_page, source_link_label
 from app.services.public_source_links import public_link as _public_link
-from app.services.scheduler_control import scheduler_status, set_scheduler_paused
+from app.services.scheduler_control import (
+    scheduler_overview,
+    scheduler_status,
+    set_scheduler_paused,
+)
 from app.services.tce_ma_review import (
     Excerpt,
     active_tce_links,
@@ -209,6 +213,7 @@ from app.services.tce_ma_review import (
 from app.services.write_admission import ApplicationSession, admit_before_row_lock
 from app.shutdown_web import shutdown_available
 
+dashboard_router = APIRouter(include_in_schema=False)
 router = APIRouter(include_in_schema=False)
 templates = Jinja2Templates(directory=str(Path(__file__).resolve().parent / "templates"))
 templates.env.globals.update(
@@ -1470,6 +1475,14 @@ def _crawl_view(run: CrawlRun) -> SimpleNamespace:
                 f"{nonnegative_int(documents_result.get('events_created'))} evento(s) · "
                 f"{nonnegative_int(documents_result.get('leads_created'))} lead(s)"
             )
+            if "collection_eligible" in documents_result:
+                for group, label in (("collection", "Da coleta"), ("backlog", "Da fila geral")):
+                    documents_progress += (
+                        f" · {label} — {nonnegative_int(documents_result.get(group + '_processed'))}"
+                        f" processado(s) de {nonnegative_int(documents_result.get(group + '_selected'))}"
+                        f" selecionado(s), {nonnegative_int(documents_result.get(group + '_deferred'))}"
+                        " fora deste lote"
+                    )
         progress_label = _crawl_progress_label(stored_sources)
     period = (run.cursor or {}).get("collection") or run.filters or {}
     if not isinstance(period, dict):
@@ -1492,7 +1505,9 @@ def _crawl_view(run: CrawlRun) -> SimpleNamespace:
         id=run.id,
         connector_label=_CONNECTOR_LABELS.get(run.connector, run.connector),
         mode_label=(
-            "Todas as etapas"
+            "Continuação de contratos"
+            if mode == COMPLETE_COLLECTION_MODE and (run.filters or {}).get("contracts_only")
+            else "Todas as etapas"
             if mode == COMPLETE_COLLECTION_MODE
             else "Reprocessamento de documentos"
             if isinstance(run.filters, dict) and run.filters.get("mode") == "documents"
@@ -1594,121 +1609,123 @@ def _filter_date(value: object) -> date | None:
     return None
 
 
-@router.get("/")
+@dashboard_router.get("/")
 async def root() -> RedirectResponse:
     return RedirectResponse("/dashboard", status_code=307)
 
 
-@router.get("/dashboard")
+@dashboard_router.get("/api/application/integrity")
+async def database_integrity_status(request: Request):
+    """Expose the current process's startup gate without querying the database."""
+    return JSONResponse(
+        {"phase": getattr(request.app.state, "integrity_phase", "ready")},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@dashboard_router.get("/dashboard")
 async def dashboard(request: Request, db: AsyncSession = Depends(get_db)):
     """Render operational counts and recent opportunities."""
     from app.services.collection_coverage import document_counters, latest_procurement_run
+    from app.services.documents.identity import noncanonical_document_ids
 
     now = datetime.now(UTC)
-    due_at = func.coalesce(Deadline.explicit_deadline_at, Deadline.estimated_deadline_at)
-    usable_deadline = deadline_usable(now)
-    counts = {
-        "Contratações monitoradas": int((await db.scalar(select(func.count(Procurement.id)))) or 0),
-        "Novos processos": int(
-            (
-                await db.scalar(
-                    select(func.count(Procurement.id)).where(
-                        Procurement.created_at >= datetime.now(UTC) - timedelta(hours=24)
-                    )
-                )
+    summary = await agenda_counts(db, now=now)
+
+    def count_rows(model, *conditions):
+        return select(func.count()).select_from(model).where(*conditions).scalar_subquery()
+
+    # Keep the common count on the covering (active, status) index. Only
+    # historical versions need a primary-key lookup to exclude them.
+    pending = (
+        Document.is_active.is_(True),
+        Document.extraction_status.in_(["pending", "ocr_required"]),
+    )
+    historical = noncanonical_document_ids().subquery()
+    historical_pending = (
+        select(Document.id).where(Document.id == historical.c.document_id, *pending).exists()
+    )
+    pending_documents = count_rows(Document, *pending) - count_rows(historical, historical_pending)
+
+    # Independent counts share one round trip without multiplying rows across tables.
+    indicators = await db.execute(
+        select(
+            count_rows(Procurement).label("procurements"),
+            count_rows(Procurement, Procurement.created_at >= now - timedelta(hours=24)).label(
+                "new"
+            ),
+            count_rows(ProcurementEvent, event_verified()).label("events"),
+            count_rows(Company).label("companies"),
+            count_rows(CrawlRun, CrawlRun.status == CrawlRunStatus.FAILED).label("errors"),
+            pending_documents.label("pending_documents"),
+            select(func.max(SourceRecord.collected_at))
+            .where(
+                SourceRecord.http_status.between(200, 299),
+                SourceRecord.availability.in_(["available", "empty"]),
             )
-            or 0
-        ),
-        "Eventos detectados": int(
-            (await db.scalar(select(func.count(ProcurementEvent.id)).where(event_verified()))) or 0
-        ),
-        "Empresas identificadas": int((await db.scalar(select(func.count(Company.id)))) or 0),
-        "Leads": int((await db.scalar(select(func.count(Lead.id)).where(lead_current()))) or 0),
-        "Prazos em 24 horas": int(
-            (
-                await db.scalar(
-                    select(func.count(Deadline.id)).where(
-                        due_at >= now, due_at <= now + timedelta(hours=24), usable_deadline
-                    )
-                )
-            )
-            or 0
-        ),
-        "Prazos vencidos": int(
-            (await db.scalar(select(func.count(Deadline.id)).where(due_at < now, usable_deadline)))
-            or 0
-        ),
-        "Pendências de revisão": int(
-            (
-                await db.scalar(
-                    select(func.count(Lead.id)).where(
-                        Lead.lead_status == LeadStatus.PENDING_REVIEW, lead_current()
-                    )
-                )
-            )
-            or 0
-        ),
-        "Erros de coleta": int(
-            (
-                await db.scalar(
-                    select(func.count(CrawlRun.id)).where(CrawlRun.status == CrawlRunStatus.FAILED)
-                )
-            )
-            or 0
-        ),
-    }
-    recent = (
-        await db.scalars(
-            loaded_opportunities(
-                opportunity_query(OpportunityFilters(status="actionable"), now=now)
-            ).limit(10)
+            .scalar_subquery()
+            .label("last_collection"),
         )
-    ).all()
-    leads = await _lead_views(db, recent, return_to="/leads?lead_status=actionable")
+    )
+    archive = indicators.one()
+    counts = {
+        "Contratações monitoradas": archive.procurements,
+        "Novos processos": archive.new,
+        "Eventos detectados": archive.events,
+        "Empresas identificadas": archive.companies,
+        "Leads": summary.total,
+        "Prazos em 24 horas": summary.due_24h,
+        "Prazos vencidos": summary.overdue,
+        "Pendências de revisão": summary.pending_review,
+        "Erros de coleta": archive.errors,
+    }
+    leads = []
+    if summary.actionable:
+        recent = (
+            await db.scalars(
+                loaded_opportunities(
+                    opportunity_query(OpportunityFilters(status="actionable"), now=now)
+                ).limit(10)
+            )
+        ).all()
+        leads = await _lead_views(db, recent, return_to="/leads?lead_status=actionable")
     agenda = []
-    for title, params, hint in [
+    for title, params, hint, total in [
         (
             "Prazo aberto para diligência ou recurso",
             {"due": "open"},
             "Oportunidades com prazo vigente na fonte oficial",
+            summary.open_responses,
         ),
-        ("Aguardando revisão", {"lead_status": "pending_review"}, "Decisões humanas pendentes"),
+        (
+            "Aguardando revisão",
+            {"lead_status": "pending_review"},
+            "Decisões humanas pendentes",
+            summary.pending_review,
+        ),
         (
             "Prazos próximos",
             {"due": "72h", "lead_status": "actionable"},
             "Oportunidades para revisar em até 72 horas",
+            summary.due_72h,
         ),
-        ("Novas oportunidades", {"lead_status": "new"}, "Ainda não analisadas"),
+        ("Novas oportunidades", {"lead_status": "new"}, "Ainda não analisadas", summary.new),
         (
             "Ajustes solicitados",
             {"lead_status": "needs_changes"},
             "Análises que precisam de complemento",
+            summary.needs_changes,
         ),
     ]:
-        selected = OpportunityFilters.from_params(params, timezone=get_settings().timezone)
         agenda.append(
             SimpleNamespace(
                 title=title,
                 hint=hint,
-                total=await opportunity_count(db, selected, now=now),
+                total=total,
                 href="/leads?" + urlencode(params),
             )
         )
-    last_collection = await db.scalar(
-        select(func.max(SourceRecord.collected_at)).where(
-            SourceRecord.http_status.between(200, 299),
-            SourceRecord.availability.in_(["available", "empty"]),
-        )
-    )
-    pending_documents = int(
-        await db.scalar(
-            select(func.count(Document.id)).where(
-                Document.is_active.is_(True),
-                Document.extraction_status.in_(["pending", "ocr_required"]),
-            )
-        )
-        or 0
-    )
+    last_collection = archive.last_collection
     last_run = await latest_procurement_run(db)
     first_use = not any(counts.values()) and not await db.scalar(
         select(
@@ -1721,7 +1738,7 @@ async def dashboard(request: Request, db: AsyncSession = Depends(get_db)):
             )
         )
     )
-    return templates.TemplateResponse(
+    response = templates.TemplateResponse(
         request,
         "dashboard.html",
         {
@@ -1729,15 +1746,19 @@ async def dashboard(request: Request, db: AsyncSession = Depends(get_db)):
             "leads": leads,
             "agenda": agenda,
             "first_use": first_use,
-            "scheduler": await scheduler_status(db, get_settings()),
+            "scheduler": await asyncio.to_thread(scheduler_overview, get_settings()),
             "last_collection": _local_datetime(last_collection) if last_collection else None,
-            "pending_documents": pending_documents,
+            "pending_documents": archive.pending_documents,
             "last_procurement_run": _crawl_view(last_run) if last_run else None,
             "document_counts": document_counters(last_run) if last_run else {},
             "selected_uf": get_settings().default_uf,
             "collection_days": get_settings().default_lookback_days,
         },
     )
+
+    if ready := getattr(request.app.state, "dashboard_ready", None):
+        ready.set()
+    return response
 
 
 @router.get("/grupos/{group_id}")
@@ -3799,11 +3820,7 @@ async def review_lead_from_web(
     lead = await db.get(Lead, lead_id)
     if lead is None:
         raise HTTPException(status_code=404, detail="Lead não encontrado")
-    if await db.scalar(select(Lead.id).where(Lead.id == lead_id, lead_current())) is None:
-        raise HTTPException(
-            409, "Oportunidade histórica ou invalidada: consulte a evidência atual."
-        )
-    await JobLeaseRepository(db).assert_writes_allowed(now=datetime.now(UTC))
+    await require_current_lead(db, lead)
     return_to = safe_list_url(return_to)
     next_item = (
         await next_opportunity(
@@ -3815,18 +3832,7 @@ async def review_lead_from_web(
         if continue_review
         else None
     )
-    previous = lead.lead_status.value
-    lead.lead_status = LeadStatus(selected_decision.value)
-    db.add(
-        LeadReview(
-            lead_id=lead.id,
-            decision=selected_decision,
-            notes=notes.strip() or None,
-            reviewer=reviewer_name,
-            previous_status=previous,
-            reviewed_at=datetime.now(UTC),
-        )
-    )
+    record_review(db, lead, selected_decision, reviewer=reviewer_name, notes=notes.strip() or None)
     await db.commit()
     target = next_item.id if next_item else lead_id
     query = {"review": "previous" if next_item else "ok"}
@@ -3837,18 +3843,20 @@ async def review_lead_from_web(
 
 @router.get("/crawls")
 async def crawls_page(
-    request: Request, run: UUID | None = None, db: AsyncSession = Depends(get_db)
+    request: Request,
+    run: UUID | None = None,
+    page: int = Query(1, ge=1),
+    db: AsyncSession = Depends(get_db),
 ):
     settings = get_settings()
-    views, has_active = await _crawl_views(db, run)
+    history = await _crawl_views(db, run, page)
     progress_views, llm_status = await _crawl_monitor_views(db)
     return templates.TemplateResponse(
         request,
         "crawls.html",
         {
-            "crawls": views,
-            "focused_run": run,
-            "has_active": has_active,
+            **history,
+            "collection_scheduler": await asyncio.to_thread(scheduler_overview, settings),
             "monitored_crawls": progress_views,
             "monitor_has_active": any(item.active for item in progress_views),
             "resumable_crawls": await _resumable_crawl_views(db),
@@ -4009,15 +4017,17 @@ async def retry_llm_batch_from_web(batch_id: UUID, db: AsyncSession = Depends(ge
 
 @router.get("/crawls/table")
 async def crawls_table(
-    request: Request, run: UUID | None = None, db: AsyncSession = Depends(get_db)
+    request: Request,
+    run: UUID | None = None,
+    page: int = Query(1, ge=1),
+    db: AsyncSession = Depends(get_db),
 ):
     """HTMX fragment repolled while a crawl is still running or pending."""
 
-    views, has_active = await _crawl_views(db, run)
     return templates.TemplateResponse(
         request,
         "_crawl_table.html",
-        {"crawls": views, "has_active": has_active, "focused_run": run},
+        await _crawl_views(db, run, page),
     )
 
 
@@ -4125,13 +4135,16 @@ async def retry_documents_from_web(run_id: UUID, db: AsyncSession = Depends(get_
     return RedirectResponse("/crawls", status_code=303)
 
 
-async def _crawl_views(
-    db: AsyncSession, focused_run: UUID | None = None
-) -> tuple[list[SimpleNamespace], bool]:
+async def _crawl_views(db: AsyncSession, focused_run: UUID | None, page: int) -> dict[str, Any]:
+    page_size = 25
     statement = select(CrawlRun)
     if focused_run:
         statement = statement.where(CrawlRun.id == focused_run)
-    rows = (await db.scalars(statement.order_by(CrawlRun.created_at.desc()).limit(200))).all()
+        page = 1
+    statement = statement.order_by(CrawlRun.created_at.desc(), CrawlRun.id.desc())
+    rows = (await db.scalars(statement.offset((page - 1) * page_size).limit(page_size + 1))).all()
+    has_next = len(rows) > page_size
+    rows = rows[:page_size]
     if focused_run and not rows:
         raise HTTPException(status_code=404, detail="Execução de coleta não encontrada")
     views = [_crawl_view(run) for run in rows]
@@ -4158,7 +4171,13 @@ async def _crawl_views(
             and batch.last_run_id == run.id
             and not view.active
         )
-    return views, any(view.active for view in views)
+    return {
+        "crawls": views,
+        "focused_run": focused_run,
+        "has_active": any(view.active for view in views),
+        "history_page": page,
+        "history_has_next": has_next,
+    }
 
 
 async def _attach_collection_details(

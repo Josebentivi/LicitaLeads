@@ -37,7 +37,12 @@ from app.models import (
     Procurement,
 )
 from app.repositories.crawls import JobLeaseRepository
-from app.services.llm.analyzer import EvidenceBoundLLMEventAnalyzer
+from app.services.llm.analyzer import (
+    EvidenceBoundLLMEventAnalyzer,
+    LLMEventAnalysis,
+    LLMEvidenceError,
+    quote_pattern,
+)
 from app.services.llm.providers import PROMPT_VERSION, LLMReply, OpenAIChatLLMProvider
 
 logger = logging.getLogger(__name__)
@@ -294,6 +299,36 @@ def context_pages(context: dict[str, Any]) -> dict[int, str] | None:
     return {int(k): v for k, v in context.get("pages", {}).items()} or None
 
 
+async def _validated_analyses(
+    session: AsyncSession, work: LLMWorkItem, raw: list[dict[str, Any]]
+) -> list[LLMEventAnalysis]:
+    """Only stored source passages can prove a quote, never prompt headings or titles."""
+    if not isinstance(raw, list):
+        raise LLMEvidenceError("Invalid analysis list")
+    if not raw:
+        return []
+    ids = [UUID(c["id"]) for c in (work.context or {}).get("chunks", [])]
+    if not ids and work.chunk_id:
+        ids.append(work.chunk_id)
+    rows = (
+        await session.execute(
+            select(DocumentChunk.page_number, DocumentChunk.text)
+            .where(DocumentChunk.document_id == work.document_id, DocumentChunk.id.in_(ids))
+            .order_by(DocumentChunk.sequence)
+        )
+    ).all()
+    analyses = EvidenceBoundLLMEventAnalyzer.validate(raw, "\n\n".join(text for _, text in rows))
+    for analysis in analyses:
+        for quote in analysis.evidence_quotes:
+            pattern = quote_pattern(quote)
+            if not any(
+                (quote.page is None or quote.page == page) and pattern.search(text)
+                for page, text in rows
+            ):
+                raise LLMEvidenceError("Quote does not match a single source passage")
+    return analyses
+
+
 def cache_context(context: dict[str, Any]) -> dict[str, Any]:
     """Local row IDs do not change the content/location sent to the provider."""
     return {
@@ -477,6 +512,8 @@ class LLMQueueService:
         self.clock = clock or (lambda: datetime.now(UTC))
 
     async def backfill(self) -> dict[str, Any]:
+        from app.services.documents.identity import noncanonical_document_ids
+
         if not self.settings.llm_enabled:
             raise ValueError("Ative LLM_ENABLED antes de enfileirar análises")
         async with self.factory() as session:
@@ -486,6 +523,7 @@ class LLMQueueService:
                         select(Document.id)
                         .where(
                             Document.is_active.is_(True),
+                            Document.id.not_in(noncanonical_document_ids()),
                             Document.extraction_status == ExtractionStatus.EXTRACTED,
                         )
                         .order_by(Document.created_at, Document.id)
@@ -539,28 +577,33 @@ class LLMQueueService:
             work.status = "cancelled"
             return
         doc, chunk = current
-        analyses = EvidenceBoundLLMEventAnalyzer.validate(
-            result.analyses,
-            (work.context or {}).get("text", chunk.text),
-            pages=context_pages(work.context or {}),
-        )
         # Import lazily: the processor only imports enqueue_document at commit.
         from app.services.ingestion.processor import DocumentProcessingService
 
         service = DocumentProcessingService(self.settings, session_factory=self.factory)
         try:
-            procurement = await session.get(Procurement, doc.procurement_id)
-            if procurement:
-                await service._detect_llm_events(
-                    session,
-                    procurement,
-                    doc,
-                    chunk,
-                    analyses=analyses,
-                    context_chunk_ids=[
-                        UUID(c["id"]) for c in (work.context or {}).get("chunks", [])
-                    ],
-                )
+            async with session.begin_nested():
+                analyses = await _validated_analyses(session, work, result.analyses)
+                procurement = await session.get(Procurement, doc.procurement_id)
+                if procurement:
+                    await service._detect_llm_events(
+                        session,
+                        procurement,
+                        doc,
+                        chunk,
+                        analyses=analyses,
+                        context_chunk_ids=[
+                            UUID(c["id"]) for c in (work.context or {}).get("chunks", [])
+                        ],
+                    )
+        except ValueError:
+            # Keep the billed response and attempt for audit, but quarantine a bad
+            # legacy cache entry so an explicit retry can request a fresh response.
+            result.cache_key = digest(["rejected", result.id, result.cache_key])
+            work.status, work.next_attempt_at = "failed", None
+            work.error = {"error": True, "code": "evidence_rejected"}
+            logger.warning("llm_application_rejected", extra={"context": {"work_id": str(work.id)}})
+            return
         finally:
             await service.aclose()
         work.status, work.result_id = "succeeded", result.id
@@ -673,28 +716,21 @@ class LLMQueueService:
     async def _finish(
         self, dispatch: Dispatch, reply: LLMReply, fence: Callable[[AsyncSession], Any]
     ) -> None:
-        analyses = None
-        if not reply.diagnostic.get("error"):
-            try:
-                analyses = [
-                    a.model_dump(mode="json")
-                    for a in EvidenceBoundLLMEventAnalyzer.validate(
-                        reply.analyses,
-                        dispatch.text,
-                        pages=dispatch.pages
-                        or ({dispatch.page: dispatch.text} if dispatch.page else None),
-                    )
-                ]
-            except Exception:
-                logger.warning(
-                    "llm_evidence_rejected", extra={"context": {"work_id": str(dispatch.work_id)}}
-                )
         async with write_session(self.factory) as session:
             await fence(session)
             attempt = await session.get(LLMAttempt, dispatch.attempt_id)
             work = await session.get(LLMWorkItem, dispatch.work_id)
             if attempt is None or work is None:
                 return
+            analyses = None
+            if not reply.diagnostic.get("error"):
+                try:
+                    validated = await _validated_analyses(session, work, reply.analyses)
+                    analyses = [a.model_dump(mode="json") for a in validated]
+                except ValueError:
+                    logger.warning(
+                        "llm_evidence_rejected", extra={"context": {"work_id": str(work.id)}}
+                    )
             attempt.finished_at = self.clock()
             attempt.input_tokens, attempt.output_tokens = reply.input_tokens, reply.output_tokens
             if reply.input_tokens is not None and reply.output_tokens is not None:

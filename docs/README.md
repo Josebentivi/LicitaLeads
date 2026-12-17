@@ -20,6 +20,7 @@ comportamento que o sistema não implemente.
 | [Segurança](seguranca.md) | Downloads, arquivos ZIP, segredos e privacidade |
 | [Operação](operacao.md) | Banco, migrations, testes, lint e troubleshooting |
 | [Coletas incrementais](coletas_incrementais.md) | Cobertura, versões, continuidade e histórico |
+| [Validação da coleta de 17/12/2026](validacao_coleta_2026-12-17.md) | Correções da auditoria, testes de regressão e medições locais |
 | [Fila de IA](fila_ia.md) | Análises assíncronas, limites, custos e retentativas |
 | [Testes locais](testes_locais.md) | Etapas da suíte, preparação e alcance da validação |
 

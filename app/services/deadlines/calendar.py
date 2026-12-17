@@ -108,7 +108,12 @@ class BrazilBusinessCalendar:
                 return holiday
             if holiday.scope == "state" and holiday.uf == normalized_uf:
                 return holiday
-            if holiday.scope == "municipal" and holiday.municipality_ibge == municipality_ibge:
+            if (
+                holiday.scope == "municipal"
+                and municipality_ibge
+                and holiday.municipality_ibge == municipality_ibge
+                and (not holiday.uf or not normalized_uf or holiday.uf == normalized_uf)
+            ):
                 return holiday
         return None
 

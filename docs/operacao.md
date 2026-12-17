@@ -58,16 +58,61 @@ O launcher (`scripts/launcher.py`, apenas biblioteca padrão):
   SQLite;
 - cria o `.env` a partir de `.env.example` se estiver ausente e valida a
   configuração antes de subir o servidor;
-- aplica as migrations e sobe a API/UI (`run.py --migrate`);
+- confere a revisão do banco em `run.py --migrate`. Se houver atualização pendente,
+  executa o Alembic e confere a revisão novamente antes de iniciar a API.
 - no fluxo com dependências de desenvolvimento, tenta preparar o driver de
   navegador para a suíte local; `--check` não instala nem baixa componentes;
-- sobe o scheduler em segundo plano (log em `data/scheduler.log`) e o encerra
-  junto com a aplicação;
+- inicia o scheduler em segundo plano e o encerra junto com a aplicação. Em pastas
+  sincronizadas, o log fica em `%LOCALAPPDATA%\LicitaLeads\logs\<identificador do banco>\scheduler.log`.
+  O console mostra o caminho completo. O histórico anterior em `data/scheduler.log`
+  é preservado e essa continua sendo a localização em pastas sem sincronização.
 - abre o navegador em <http://localhost:8000> quando `/health` responde;
 - se a aplicação já estiver em execução, apenas abre o navegador.
 
+### Tempo de abertura e integridade do SQLite
+
+Na abertura pelo `iniciar.bat`, a API confere primeiro o esquema do arquivo
+SQLite. Com a revisão atual, a consulta ao painel pode começar imediatamente.
+Quando é necessário verificar o banco, uma conexão separada executa
+`PRAGMA integrity_check` em segundo plano, inclusive a conferência dos índices
+com as tabelas. A primeira renderização do painel tem prioridade. No modo
+`--no-browser`, a leitura começa assim que a API inicia.
+
+Durante a verificação, as conexões da API abrem o arquivo em modo somente
+leitura. Ações de gravação recebem HTTP 503, com exceção do pedido de encerramento.
+O agendador, as coletas, o processamento de IA e a recuperação de tarefas pendentes
+aguardam a aprovação. O painel libera os controles automaticamente após a
+recuperação, respeitando as pausas configuradas. O estado pode ser consultado em
+`GET /api/application/integrity` (`checking`, `ready`, `failed`, `changed` ou `error`).
+Encerrar durante a leitura cancela o trabalho sem aprovar a verificação.
+
+Se houver corrupção, erro de acesso ou mudança do arquivo durante a leitura,
+as gravações continuam bloqueadas. O inicializador preserva o banco existente.
+Se o esquema sequer puder ser lido, a abertura é interrompida. Encerre as
+instâncias, confira o caminho efetivo com `--check` e preserve uma cópia do
+banco e arquivos auxiliares antes de qualquer recuperação. Use uma cópia
+de segurança verificada sempre que disponível. O reparo explícito com
+`--repair` pode recuperar apenas parte dos dados ou separar o original em
+`*.corrupt-<data>.db` e criar um banco novo. A primeira transferência de um
+banco legado para o disco local e as migrações de esquema continuam exigindo
+validação antes de gravar ou abrir a versão atualizada.
+
+Em bancos de pelo menos 64 MiB, o inicializador registra a conclusão do
+`PRAGMA integrity_check` em `%LOCALAPPDATA%\LicitaLeads\integrity`. O registro guarda
+o horário e uma assinatura calculada a partir da identidade do arquivo, tamanho,
+datas do sistema de arquivos e cabeçalho SQLite. A assinatura não cobre o
+conteúdo de todas as páginas e não substitui o backup.
+
+Durante sete dias, se a assinatura continuar igual, o inicializador lê o esquema
+e reutiliza a verificação anterior. Se o banco mudar, houver dados pendentes no
+WAL ou no journal, ou o registro estiver ausente, inválido ou vencido, a
+verificação completa é repetida. Registros antigos de `quick_check` não dispensam
+essa etapa. Para forçar uma nova verificação mesmo com o registro
+válido, use `iniciar.bat --verify-db` com a aplicação fechada. O diagnóstico
+`--check` continua somente leitura.
+
 Flags: `--check` (diagnóstico sem alterações), `--venv CAMINHO`, `--repair`
-(recria a `.venv`), `--reinstall`, `--upgrade-pip`, `--no-browser`,
+(recria a `.venv` e tenta recuperar o SQLite offline), `--reinstall`, `--upgrade-pip`, `--no-browser`,
 `--no-scheduler`, `--no-dev` e `--no-ocr` (instalação mínima). O extra OCR
 instala `Pillow`/`pytesseract`; o binário Tesseract é detectado no PATH e, se
 ausente no Windows, o launcher oferece a instalação via `winget`
@@ -135,8 +180,8 @@ A página `/settings` tem uma **Zona de risco** com as contagens atuais e o bot�
   evidências, eventos, prazos, leads, revisões, rascunhos, contatos, empresas,
   participantes, registros de fonte, observações de campo, coletas e leases);
 - remove os arquivos baixados em `DOCUMENT_STORAGE_PATH` e
-  `RAW_DATA_STORAGE_PATH` (preservando `.gitkeep`) e trunca o
-  `data/scheduler.log` (best-effort);
+  `RAW_DATA_STORAGE_PATH` (preservando `.gitkeep`) e tenta esvaziar o arquivo
+  `data/scheduler.log` e o log local do agendador correspondente ao banco.
 - preserva o `.env`, o schema/migrations Alembic e o calendário de feriados;
 - exige a marcação da caixa de confirmação; sem ela, nada é apagado;
 - se houver coleta ativa ou job do scheduler em andamento, a página **bloqueia**
@@ -229,6 +274,12 @@ Feriados nacionais são automáticos. Estaduais/municipais vão em
 date,name,scope,uf,municipality_ibge
 2026-07-28,Adesão do Maranhão à Independência do Brasil,state,MA,
 ```
+
+Para feriados municipais, use o código IBGE de sete dígitos em
+`municipality_ibge`. O cálculo só adota o código confirmado pela fonte
+da contratação. Códigos conflitantes exigem conferência. O arquivo fornece
+as datas conhecidas, sem garantir cobertura completa. A estimativa mantém
+o aviso de revisão.
 
 ## Testes e qualidade
 

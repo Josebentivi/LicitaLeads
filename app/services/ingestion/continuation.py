@@ -26,6 +26,10 @@ async def create_continuation(
     parent = await session.get(CrawlRun, run_id)
     if parent is None:
         raise LookupError("Coleta não encontrada")
+    if parent.connector == "complete" and not automatic:
+        from app.services.ingestion.contract_plan import resume_contracts
+
+        return await resume_contracts(session, run_id)
     batch = (
         await session.scalar(
             select(CollectionBatch).where(CollectionBatch.id == parent.batch_id).with_for_update()
@@ -60,6 +64,10 @@ async def create_continuation(
     ]
     if connector.startswith("municipal:"):
         names = [connector]
+    elif filters.get("mode") in {"procurements", "contracts", "price_registries", "documents"}:
+        from app.services.ingestion.pipeline import IngestionPipeline
+
+        names = IngestionPipeline._lease_names(pipeline_request_from_filters(filters))
     if filters.get("mode") == FEDERAL_BATCH_MODE:
         names = [FEDERAL_LEASE]
         filters["automatic_federal_continuation"] = automatic
@@ -122,6 +130,21 @@ def pipeline_request_from_filters(filters: dict[str, Any]) -> Any:
 
 async def execute_continuation(run_id: UUID, filters: dict[str, Any]) -> Any:
     mode = filters.get("mode")
+    if mode == "complete" and filters.get("contracts_only"):
+        from app.services.ingestion.complete_collection import (
+            CollectionScope,
+            CollectionTicket,
+            CompleteCollection,
+        )
+
+        scope = CollectionScope(
+            uf=filters["uf"],
+            start_date=date.fromisoformat(filters["start_date"]),
+            end_date=date.fromisoformat(filters["end_date"]),
+        )
+        return await CompleteCollection().run(
+            CollectionTicket(run_id, filters["generation"]), scope, contracts_only=True
+        )
     if mode == FEDERAL_BATCH_MODE:
         from app.services.ingestion.federal_payments import FederalCoverageService
 

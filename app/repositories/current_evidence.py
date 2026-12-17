@@ -1,5 +1,7 @@
 """SQL evidence predicates, including every ancestor of an archive member."""
 
+from functools import cache
+
 from sqlalchemy import exists, or_, select
 from sqlalchemy.orm import aliased
 
@@ -7,11 +9,17 @@ from app.models import Document, Evidence
 from app.models.participation import DocumentAlias, DocumentIdentity
 
 
+@cache
 def inactive_document_ids():
+    """Share one recursive CTE per statement. The database still reads current rows."""
     previous_content = select(DocumentAlias.document_id).where(
-        DocumentAlias.proof == "previous_content"
+        DocumentAlias.proof.in_(["previous_content", "reactivation_pending"])
     )
-    inactive_canonical = select(Document.id).where(Document.is_active.is_(False)).correlate(None)
+    inactive_canonical = (
+        select(Document.id)
+        .where(or_(Document.is_active.is_(False), Document.id.in_(previous_content)))
+        .correlate(None)
+    )
     inactive_aliases = (
         select(DocumentAlias.document_id)
         .join(DocumentIdentity)

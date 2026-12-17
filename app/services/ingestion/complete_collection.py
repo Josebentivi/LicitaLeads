@@ -36,6 +36,13 @@ from app.services.ingestion.continuation import (
     create_continuation,
     pipeline_request_from_filters,
 )
+from app.services.ingestion.contract_plan import (
+    contract_step,
+    finished,
+    link_contract_child,
+    planned_children,
+    save_step,
+)
 from app.services.ingestion.federal_payments import FederalCoverageService, FederalScope
 from app.services.ingestion.municipal_payments import MunicipalPaymentIngestionService
 from app.services.ingestion.pipeline import IngestionPipeline, PipelineRequest, PipelineSummary
@@ -240,7 +247,7 @@ class CompleteCollection:
                 status=result.status,
                 note=result.note,
             )
-            if result.run_ids or result.status != "running":
+            if result.run_ids or (result.status != "running" and key != "contracts"):
                 stage["run_ids"] = [str(item) for item in result.run_ids]
             if result.batch_id is not None:
                 stage["batch_id"] = str(result.batch_id)
@@ -297,7 +304,9 @@ class CompleteCollection:
             # Recovery or another worker owns the terminal state.
             return
 
-    async def run(self, ticket: CollectionTicket, scope: CollectionScope) -> None:
+    async def run(
+        self, ticket: CollectionTicket, scope: CollectionScope, *, contracts_only: bool = False
+    ) -> None:
         if ticket.generation is None:
             return
         worker = asyncio.current_task()
@@ -329,7 +338,9 @@ class CompleteCollection:
                 results.append(outcome.status)
 
         tasks: tuple[asyncio.Task[None], ...]
-        if scope.procurements_only:
+        if contracts_only:
+            tasks = (asyncio.create_task(chain(("contracts",))),)
+        elif scope.procurements_only:
             tasks = (asyncio.create_task(chain(("procurements",))),)
         else:
             tasks = (
@@ -405,18 +416,26 @@ class CompleteCollection:
             await self._stage(ticket, request.mode, StepResult("running"))
         child_id: UUID | None = None
         try:
-            async with self._locked(ticket) as (db, _):
+            async with self._locked(ticket) as (db, parent):
                 if resume_from is not None:
                     child, filters = await create_continuation(db, resume_from, require_latest=True)
                     child_id = child.id
                     request = pipeline_request_from_filters(filters)
-            request = replace(request, parent_run_id=ticket.run_id)
+                request = replace(request, parent_run_id=ticket.run_id)
+                if request.mode == "contracts" and request.agency_cnpj:
+                    if child_id is None:
+                        child = self.pipeline.pending_run(request)
+                        db.add(child)
+                        child_id = child.id
+                    else:
+                        child.filters = request.as_json()
+                    link_contract_child(parent, request.agency_cnpj, child_id)
             summary = (
                 await self.pipeline.run(request, run_id=child_id)
                 if child_id is not None
                 else await self.pipeline.run(request)
             )
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, Exception):
             if child_id is not None:
                 await self._cancel_unstarted_child(child_id)
             raise
@@ -442,7 +461,9 @@ class CompleteCollection:
         return StepResult(
             summary.status.value,
             f"{summary.records_created} contratações novas · "
-            f"{docs.get('documents_processed', 0)} documentos analisados · "
+            f"{docs.get('documents_processed', 0)} documentos processados neste lote · "
+            f"{docs.get('collection_processed', 0)} da coleta · "
+            f"{docs.get('collection_deferred', 0)} da coleta fora do lote · "
             f"{docs.get('leads_created', 0)} oportunidades geradas",
             [summary.run_id],
         )
@@ -546,7 +567,10 @@ class CompleteCollection:
             return batch, work
 
     async def _contracts(self, ticket: CollectionTicket, scope: CollectionScope) -> StepResult:
-        agencies = self.settings.contract_agency_cnpjs
+        async with self.sessions() as db:
+            stage = contract_step(await db.get_one(CrawlRun, ticket.run_id))
+            previous = await planned_children(db, stage)
+        agencies = stage.get("agencies") or self.settings.contract_agency_cnpjs
         if not agencies:
             async with self.sessions() as db:
                 agencies = sorted(
@@ -567,23 +591,32 @@ class CompleteCollection:
                 )
         if not agencies:
             return StepResult("skipped", "Nenhum órgão conhecido nesta UF")
-        summaries = []
-        for agency in dict.fromkeys(agencies):
-            summaries.append(
-                await self._collect_pipeline(
-                    ticket,
-                    self._request(
-                        scope,
-                        mode="contracts",
-                        process_documents=False,
-                        agency_cnpj=agency,
-                    ),
-                )
+        agencies = list(dict.fromkeys(agencies))
+        if stage.get("request"):
+            request = pipeline_request_from_filters(stage["request"])
+        else:
+            request = self._request(scope, mode="contracts", process_documents=False)
+            async with self._locked(ticket) as (_, parent):
+                save_step(parent, agencies=agencies, request=request.as_json(), agency_runs={})
+        statuses: list[str] = []
+        created = 0
+        for agency in agencies:
+            retry = None
+            if agency in previous:
+                child, batch = previous[agency]
+                if finished(child, batch):
+                    statuses.append("completed")
+                    continue
+                if batch and batch.status != "complete":
+                    retry = child.id
+            summary = await self._collect_pipeline(
+                ticket, replace(request, agency_cnpj=agency), resume_from=retry
             )
+            statuses.append(summary.status.value)
+            created += summary.records_created
         return StepResult(
-            _combined_status([summary.status.value for summary in summaries]),
-            f"{sum(item.records_created for item in summaries)} contratos novos · {len(summaries)} órgãos",
-            [summary.run_id for summary in summaries],
+            _combined_status(statuses),
+            f"{created} contratos novos nesta execução · {len(agencies)} órgãos no plano",
         )
 
     async def _payment_step(self, run_ids: list[UUID], missing: bool, label: str) -> StepResult:

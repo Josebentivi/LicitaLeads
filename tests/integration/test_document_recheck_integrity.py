@@ -294,10 +294,20 @@ async def test_late_recheck_cannot_overwrite_newly_processed_version(
         summary = await fresh_service.process_pending(document_ids=(document_id,))
         assert summary.events_created == summary.leads_created == 1
         before = await _snapshot(database)
-        accepted = before["Document"][document_id]
+        from app.services.documents.identity import canonical_document_ids
+
+        async with database.sessions() as session:
+            accepted_id = (await canonical_document_ids(session, [document_id]))[0]
+        assert accepted_id != document_id
+        accepted = before["Document"][accepted_id]
         assert accepted["file_hash"] == hashlib.sha256(fresh_content).hexdigest()
         assert accepted["extracted_text"] == _event_text(9)
-        assert len(before["DocumentChunk"]) == 1
+        assert before["Document"][document_id]["file_hash"] == hashlib.sha256(initial).hexdigest()
+        assert len(before["DocumentChunk"]) == 2
+        assert {row["document_id"]: row["text"] for row in before["DocumentChunk"].values()} == {
+            document_id: initial.decode(),
+            accepted_id: _event_text(9),
+        }
         downloader.release.set()
         result = await asyncio.wait_for(stale, timeout=30)
         assert result.events_created == result.leads_created == 0
@@ -744,11 +754,14 @@ async def test_session_poll_and_direct_recheck_download_only_the_official_zip_pa
 async def test_session_poll_cannot_mark_a_new_version_checked_after_an_obsolete_attempt(
     database: DatabaseContext, tmp_path: Path, download_fails: bool, thread_extraction: None
 ) -> None:
+    from app.services.documents.identity import canonical_document_ids
+
     document_id = await _pending_document(database)
+    initial_content = b"Versao inicial sem evento."
     initial_service = DocumentProcessingService(
         _settings(tmp_path),
         session_factory=database.sessions,
-        downloader=FakeDownloader(b"Versao inicial sem evento."),
+        downloader=FakeDownloader(initial_content),
     )
     assert (await initial_service.process_pending()).documents_processed == 1
     async with database.sessions() as session, session.begin():
@@ -776,7 +789,14 @@ async def test_session_poll_cannot_mark_a_new_version_checked_after_an_obsolete_
         assert summary.documents_processed == 1
         assert summary.events_created == summary.leads_created == 1
         before = await _snapshot(database)
-        accepted = before["Document"][document_id]
+        async with database.sessions() as session:
+            accepted_id = (await canonical_document_ids(session, [document_id]))[0]
+        assert accepted_id != document_id
+        assert (
+            before["Document"][document_id]["file_hash"]
+            == hashlib.sha256(initial_content).hexdigest()
+        )
+        accepted = before["Document"][accepted_id]
         assert accepted["file_hash"] == hashlib.sha256(fresh_content).hexdigest()
         assert accepted["downloaded_at"] is not None and accepted["last_checked_at"] is not None
         downloader.release.set()

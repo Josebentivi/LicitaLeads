@@ -28,7 +28,7 @@ from app.services.ingestion import (
 from app.services.ingestion.audit import audit_sources as run_source_audit
 from app.services.ingestion.contacts import ContactEnrichmentService
 from app.services.ingestion.municipal_payments import run_selected_municipal_sources
-from app.services.ingestion.payment_import import PaymentImportService
+from app.services.ingestion.payment_import import PaymentImportErrorList, PaymentImportService
 from app.services.ingestion.payments import PaymentIngestionService
 from app.services.ingestion.processor import DocumentProcessingService
 from app.services.procurement_search import ObjectScope
@@ -212,6 +212,10 @@ def reconcile_data_command(
             help="audita atos documentais, marcadores sem homologação e vínculos oficiais",
         ),
     ] = False,
+    evidence_offsets: Annotated[
+        bool,
+        typer.Option("--evidence-offsets", help="confere as posições dos trechos nos documentos"),
+    ] = False,
     resume: Annotated[
         str | None,
         typer.Option("--resume", help="retoma o ID de uma reconciliação de participantes"),
@@ -241,7 +245,7 @@ def reconcile_data_command(
 
             from app.services.suspension_restoration import restore_suspended_state
 
-            if participation_integrity or flow_integrity or resume:
+            if participation_integrity or flow_integrity or evidence_offsets or resume:
                 raise typer.BadParameter("recuperação de notas não aceita outros modos de reparo")
             baseline_id = UUID(restore_suspended_state_from)
             if not apply:
@@ -289,16 +293,22 @@ def reconcile_data_command(
                     "backup": backup.as_dict(),
                     "result_report": str(report_path),
                 }
-        if participation_integrity and flow_integrity:
+        if sum((participation_integrity, flow_integrity, evidence_offsets)) > 1:
             raise typer.BadParameter("Escolha apenas um modo de reconciliação")
-        if participation_integrity or flow_integrity:
+        if evidence_offsets and resume:
+            raise typer.BadParameter("--evidence-offsets não aceita --resume")
+        if participation_integrity or flow_integrity or evidence_offsets:
             from uuid import UUID
 
+            from app.services.evidence_offsets import reconcile_evidence_offsets
             from app.services.flow_reconciliation import reconcile_flow
             from app.services.participation_reconciliation import reconcile_participation
 
             reconciler = reconcile_flow if flow_integrity else reconcile_participation
             report_kind = "flow" if flow_integrity else "participation"
+            if evidence_offsets:
+                reconciler = reconcile_evidence_offsets
+                report_kind = "evidence-offsets"
 
             selected_resume = UUID(resume) if resume else None
             if not apply:
@@ -307,6 +317,8 @@ def reconcile_data_command(
                 return await reconciler(async_session_factory, get_settings())
             async with exclusive_maintenance(async_session_factory) as owner:
                 integrity_impact = await reconciler(async_session_factory, get_settings())
+                if evidence_offsets and not integrity_impact["repairable"]:
+                    return {**integrity_impact, "applied": True}
                 backup = await run_blocking_maintenance(
                     lambda: create_backup(
                         get_settings(),
@@ -568,6 +580,9 @@ def import_payments_csv(
         result = run_database_async(
             service.import_bytes(content, filename=arquivo.name, source_name=fonte)
         )
+    except PaymentImportErrorList as exc:
+        typer.echo(f"Falha ao importar pagamentos. {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     finally:
         run_database_async(service.aclose())
     typer.echo(

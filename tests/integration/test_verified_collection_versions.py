@@ -12,9 +12,11 @@ from app.config import Settings
 from app.connectors.http import AsyncHTTPClient
 from app.connectors.pncp import PNCPConnector
 from app.models import (
+    CollectionBatch,
     CollectionWorkItem,
     CrawlRun,
     CrawlRunStatus,
+    Document,
     FieldChange,
     FieldObservation,
     FieldState,
@@ -48,7 +50,7 @@ def row():
     }
 
 
-def setup(database, *, etags=False):
+def setup(database, *, etags=False, document_pages=None):
     state = {
         "row": row(),
         "item": "Equipamento",
@@ -77,6 +79,8 @@ def setup(database, *, etags=False):
             if state["change_during"]:
                 state["row"]["dataAtualizacaoGlobal"] = "2026-10-28T11:00:00"
         elif path.endswith("/arquivos"):
+            if document_pages is not None:
+                return document_pages[int(request.url.params["pagina"]) - 1]
             payload = []
         else:
             payload = copy.deepcopy(state["row"])
@@ -353,15 +357,66 @@ async def test_incomplete_or_changing_bundle_is_never_certified(database, failur
     state, raw, pipeline = setup(database)
     state[failure] = True
     try:
-        await pipeline.run(PipelineRequest(connector="pncp", process_documents=False))
+        result = await pipeline.run(PipelineRequest(connector="pncp", process_documents=False))
         async with database.sessions() as session:
             assert (
                 await session.scalar(select(func.count()).select_from(VerifiedCollectionVersion))
                 == 0
             )
             assert await session.scalar(select(func.count()).select_from(Procurement)) == 1
+            if failure == "change_during":
+                run = await session.get_one(CrawlRun, result.run_id)
+                assert run.status is CrawlRunStatus.PARTIAL
+                assert "dataAtualizacaoGlobal" in (run.diagnostic or "")
+                assert await session.scalar(select(ProcurementItem.id)) is None
     finally:
         await raw.aclose()
+
+
+@pytest.mark.parametrize("missing_page", [1, 2], ids=["first-page", "later-page"])
+async def test_pncp_document_listing_404_persists_partial_crawl(database, missing_page):
+    document_url = "https://official.test/edital.pdf"
+    pages = []
+    if missing_page == 2:
+        pages.append(
+            httpx.Response(
+                200,
+                json={
+                    "data": [{"sequencialDocumento": 1, "url": document_url}],
+                    "totalPaginas": 2,
+                    "totalRegistros": 2,
+                },
+            )
+        )
+    pages.append(httpx.Response(404))
+    state, client, pipeline = setup(database, document_pages=pages)
+    async with client:
+        result = await pipeline.run(PipelineRequest(connector="pncp", process_documents=False))
+
+    async with database.sessions() as session:
+        run = await session.get_one(CrawlRun, result.run_id)
+        assert run.status is CrawlRunStatus.PARTIAL
+        prefix = f"pncp/{state['row']['numeroControlePNCP']}: documents: "
+        assert any(
+            line.startswith(prefix) and "HTTP 404" in line
+            for line in (run.diagnostic or "").splitlines()
+        )
+        assert (await session.get_one(CollectionBatch, run.batch_id)).status == "failed"
+        assert await session.scalar(select(VerifiedCollectionVersion.id)) is None
+        urls = (await session.scalars(select(Document.original_url))).all()
+        assert urls == ([document_url] if missing_page == 2 else [])
+
+
+async def test_pncp_document_listing_204_allows_completion(database):
+    _, client, pipeline = setup(database, document_pages=[httpx.Response(204)])
+    async with client:
+        result = await pipeline.run(PipelineRequest(connector="pncp", process_documents=False))
+
+    async with database.sessions() as session:
+        run = await session.get_one(CrawlRun, result.run_id)
+        assert run.status is CrawlRunStatus.COMPLETED
+        assert run.diagnostic is None
+        assert await session.scalar(select(Document.id)) is None
 
 
 async def test_verification_and_business_write_roll_back_together(database, monkeypatch):

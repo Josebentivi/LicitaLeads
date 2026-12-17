@@ -112,6 +112,37 @@ async def seed(database, settings, *, count=1, run=True):
         return document_id, parent.id if parent else None
 
 
+async def test_bad_cached_quote_is_quarantined_and_next_job_runs(database, settings):
+    await seed(database, settings, count=2)
+    async with write_session(database.sessions) as session:
+        bad, good = (
+            await session.scalars(
+                select(LLMWorkItem).order_by(LLMWorkItem.created_at, LLMWorkItem.id)
+            )
+        ).all()
+        key = bad.cache_key
+        assert good.cache_key == key  # Both jobs see the same two adjacent passages.
+        session.add(
+            LLMResult(
+                cache_key=key,
+                analyses=[{**ANALYSIS, "evidence_quotes": [{"text": "Citação ausente no corpo"}]}],
+            )
+        )
+        bad_id, good_id = bad.id, good.id
+    provider = Provider()
+    queue = LLMQueueService(settings, session_factory=database.sessions, provider=provider)
+    assert await queue.drain(wait=False) == provider.calls == 1
+    async with database.sessions() as session:
+        rejected = await session.get_one(LLMWorkItem, bad_id)
+        assert rejected.status == "failed"
+        assert rejected.error["code"] == "evidence_rejected"
+        completed = await session.get_one(LLMWorkItem, good_id)
+        assert completed.status == "succeeded"
+        fresh = await session.scalar(select(LLMResult).where(LLMResult.cache_key == key))
+        assert fresh and fresh.id == completed.result_id
+        assert fresh.analyses[0]["evidence_quotes"][0]["text"] == TEXT
+
+
 async def test_persisted_queue_cost_evidence_and_idempotency(database, settings):
     doc_id, run_id = await seed(database, settings)
     provider = Provider()

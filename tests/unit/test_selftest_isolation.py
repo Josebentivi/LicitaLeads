@@ -208,14 +208,20 @@ async def test_plain_pytest_isolates_import_time_factory_and_hostile_dotenv(
         encoding="utf-8",
     )
     (tmp_path / "test_safety.py").write_text(
-        """import asyncio, os, pytest
+        """import asyncio, json, os, pytest, tempfile
+from pathlib import Path
 from app.config import Settings, get_settings
 from app.services.application_tests import ApplicationTestService
 from sqlalchemy import text
 from app.database import async_session_factory
 
 @pytest.mark.live
-def test_import_time_factory_is_isolated():
+def test_import_time_factory_is_isolated(tmp_path, tmp_path_factory):
+    default_tmp = Path(tempfile.gettempdir())
+    (default_tmp / "left-by-library.bin").write_bytes(b"temporary")
+    (tmp_path / "integration.sqlite3").write_bytes(b"only a fixture")
+    paths = [str(default_tmp), str(tmp_path_factory.getbasetemp()), str(tmp_path)]
+    Path("scratch-paths.json").write_text(json.dumps(paths))
     settings=get_settings()
     assert settings.app_env == 'test' and not settings.llm_enabled
     assert os.environ['RUN_LIVE_CONTRACT_TESTS'] == '__EXPECTED_LIVE__'
@@ -239,6 +245,12 @@ def test_import_time_factory_is_isolated():
     environment["PYTHONPATH"] = str(repository)
     environment["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     environment.pop("PYTEST_ADDOPTS", None)
+    sibling = tmp_path / "pytest-of-user"
+    sibling.mkdir()
+    previous = sibling / "test-report-full.json"
+    previous.write_text("previous report")
+    environment["PYTEST_DEBUG_TEMPROOT"] = str(sibling)
+    junit = sibling / "results.xml"
     command = [
         sys.executable,
         "-m",
@@ -246,13 +258,21 @@ def test_import_time_factory_is_isolated():
         "-q",
         "-p",
         "no:cacheprovider",
+        f"--junitxml={junit}",
         "test_safety.py",
     ]
     if mark_expression:
         command.extend(["-m", mark_expression])
+    if mark_expression and live_environment == "false":
+        command.append(f"--basetemp={sibling}")
     service = service_for(tmp_path)
     monkeypatch.setattr(service, "_repo_root", lambda: tmp_path)
     code, output = await service._run_process(command, environment, 90)
     assert code == 0, output.decode(errors="replace")
     assert hashlib.sha256(operator.read_bytes()).hexdigest() == before
     assert marker.read_text(encoding="utf-8") == "preserve"
+    assert previous.read_text() == "previous report"
+    assert "test_import_time_factory_is_isolated" in junit.read_text(encoding="utf-8")
+    assert set(sibling.iterdir()) == {previous, junit}
+    scratch = json.loads((tmp_path / "scratch-paths.json").read_text())
+    assert all(not Path(path).exists() for path in scratch)

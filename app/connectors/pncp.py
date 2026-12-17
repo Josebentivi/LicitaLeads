@@ -11,8 +11,11 @@ from typing import Any
 import httpx
 
 from app.connectors._common import (
+    PageSequence,
     combine_discoveries,
     contains_text,
+    entity_identifier,
+    failed_query,
     failed_result,
     is_corporate_identifier,
     join_url,
@@ -20,8 +23,6 @@ from app.connectors._common import (
     nonnegative_decimal,
     normalized_identifier,
     normalized_text,
-    observed_pages,
-    pagination_number,
     positive_int,
     repeated_page,
     runtime_settings,
@@ -128,7 +129,7 @@ class PNCPConnector:
     """Read-only connector for officially documented, unauthenticated PNCP APIs."""
 
     name = "pncp"
-    adapter_version = 2  # Earlier proofs accepted non-award supplier placeholders.
+    adapter_version = 4  # Older proofs can include conflicting file URLs or unstable pages.
 
     def __init__(
         self,
@@ -150,9 +151,7 @@ class PNCPConnector:
         self.timezone = str(setting(self.settings, "timezone", "America/Sao_Paulo"))
         self._http = http_client or AsyncHTTPClient(self.settings)
         self._owns_http = http_client is None
-        self._item_cache: dict[
-            str, tuple[list[dict[str, Any]], list[RawSourceRecord], PaginationInfo]
-        ] = {}
+        self._item_cache: dict[str, tuple[list[dict[str, Any]], Exception | None]] = {}
 
     async def discover_procurements(
         self, filters: ProcurementFilters
@@ -211,7 +210,7 @@ class PNCPConnector:
         # behaviour consistent with the configured modality allow-list.
         for modality_code in modalities:
             page = 1
-            collected_rows = 0
+            sequence = PageSequence("numeroControlePNCP")
             observed_total_pages = 0
             async with PageWindow(
                 concurrency=int(setting(self.settings, "http_max_concurrency", 4)),
@@ -258,7 +257,7 @@ class PNCPConnector:
                         errors.append(exc)
                         break
                     for row in page_rows:
-                        if not self._has_procurement_identity(row):
+                        if self._procurement_identity(row) is None:
                             invalid_rows += 1
                             continue
                         try:
@@ -273,24 +272,12 @@ class PNCPConnector:
 
                     fetched_pages += 1
                     try:
-                        collected_rows += len(page_rows)
-                        observed_total_pages = observed_pages(
-                            payload,
-                            page,
-                            row_count=len(page_rows),
-                            collected_rows=collected_rows,
-                            page_size=page_size,
-                        )
+                        observed_total_pages = sequence.observe(payload, page, page_rows, page_size)
                     except ConnectorContractError as exc:
                         errors.append(exc)
                         break
-                    total_pages += observed_total_pages if page == 1 else 0
-                    if page == 1:
-                        total_records += (
-                            to_int(payload.get("totalRegistros"))
-                            if isinstance(payload, dict)
-                            else None
-                        ) or len(page_rows)
+                    total_pages = observed_total_pages
+                    total_records = sequence.declared_records or sequence.collected
                     has_more = page < observed_total_pages
                     if (
                         page_budget_exhausted(
@@ -322,6 +309,14 @@ class PNCPConnector:
             fetched_pages=fetched_pages,
             truncated=truncated,
         )
+        if errors and isinstance(errors[0], ConnectorHTTPError):
+            return failed_query(
+                mapped,
+                errors[0],
+                f"listar as contratações do PNCP (/contratacoes/{kind})",
+                records,
+                pagination,
+            )
         if mapped:
             diagnostic = None
             if errors or truncated or invalid_rows:
@@ -380,19 +375,19 @@ class PNCPConnector:
                 "GET", endpoint, rate_scope="pncp.procurement_detail", bypass_replay=bypass_replay
             )
         except _HTTP_EXCEPTIONS as exc:
-            return failed_result(None, exc)
-        if not isinstance(response.payload, dict) or not self._has_procurement_identity(
-            response.payload
+            return failed_query(None, exc, "consultar o detalhe da compra no PNCP")
+        if (
+            not isinstance(response.payload, dict)
+            or self._procurement_identity(response.payload) != reference
         ):
-            failure: ConnectorResult[RawProcurementDetail | None] = failed_result(
-                None,
-                ConnectorContractError(
-                    "PNCP detail without procurement identity", url=response.url
-                ),
+            return ConnectorResult(
+                data=None,
+                availability=DataAvailability.TEMPORARY_ERROR,
+                raw_records=[source_record(self.name, response)],
+                source_urls=[response.url],
+                detail_conflict="identity",
+                diagnostic="identidade do detalhe ausente ou divergente da compra consultada no PNCP",
             )
-            failure.raw_records = [source_record(self.name, response)]
-            failure.source_urls = [response.url]
-            return failure
         procurement = self._map_procurement(response.payload, response.url, detail=True)
         return ConnectorResult(
             data=procurement,
@@ -408,11 +403,9 @@ class PNCPConnector:
         reference = parse_pncp_external_id(external_id)
         path = f"orgaos/{reference.cnpj}/compras/{reference.year}/{reference.sequence}/itens"
         rows, row_refs, records, pagination, error = await self._collect_integration(path)
-        if error is None:
-            # Reuse the same audited item rows when the pipeline requests results.
-            self._item_cache[external_id] = (rows, records, pagination)
-        if error is not None and not records:
-            return failed_result([], error)
+        # Never retry just the item listing while fetching results. Even on failure,
+        # outcomes must refer to the same audited set of items as the pipeline.
+        self._item_cache[external_id] = (rows, error)
         records_by_ref = self._records_by_ref(records)
         items = [
             self._map_item(
@@ -424,13 +417,11 @@ class PNCPConnector:
             for row, row_ref in zip(rows, row_refs, strict=False)
             if self._has_item_identity(row) and row_ref in records_by_ref
         ]
-        if error is not None and not items:
-            result: ConnectorResult[list[RawProcurementItem]] = failed_result([], error)
-            result.source_urls = unique_urls(records)
-            result.raw_records = records
-            result.pagination = pagination
-            return result
-        partial = error is not None or len(items) != len(rows) or pagination.truncated
+        if error is not None:
+            return failed_query(
+                items, error, "listar os itens do PNCP (/itens)", records, pagination
+            )
+        partial = len(items) != len(rows) or pagination.truncated
         return ConnectorResult(
             data=items,
             availability=(
@@ -451,29 +442,41 @@ class PNCPConnector:
         self._item_cache.pop(external_id, None)
 
     async def fetch_documents(self, external_id: str) -> ConnectorResult[list[RawDocument]]:
+        from app.services.documents.pncp_urls import PNCPDocumentConflict, check_document_identity
+
         reference = parse_pncp_external_id(external_id)
         path = f"orgaos/{reference.cnpj}/compras/{reference.year}/{reference.sequence}/arquivos"
         rows, row_refs, records, pagination, error = await self._collect_integration(path)
-        if error is not None and not records:
-            return failed_result([], error)
         records_by_ref = self._records_by_ref(records)
-        documents = [
-            self._map_document(
-                row,
-                external_id,
-                records_by_ref[row_ref].endpoint,
-                source_record_ref=row_ref,
+        documents = []
+        conflict = False
+        for row, row_ref in zip(rows, row_refs, strict=True):
+            if not self._has_document_identity(row) or row_ref not in records_by_ref:
+                continue
+            try:
+                check_document_identity(
+                    str(row.get("url") or row.get("uri")),
+                    reference.cnpj,
+                    reference.year,
+                    reference.sequence,
+                    row.get("sequencialDocumento"),
+                )
+            except PNCPDocumentConflict:
+                conflict = True
+                continue
+            documents.append(
+                self._map_document(
+                    row,
+                    external_id,
+                    records_by_ref[row_ref].endpoint,
+                    source_record_ref=row_ref,
+                )
             )
-            for row, row_ref in zip(rows, row_refs, strict=False)
-            if self._has_document_identity(row) and row_ref in records_by_ref
-        ]
-        if error is not None and not documents:
-            result: ConnectorResult[list[RawDocument]] = failed_result([], error)
-            result.source_urls = unique_urls(records)
-            result.raw_records = records
-            result.pagination = pagination
-            return result
-        partial = error is not None or len(documents) != len(rows) or pagination.truncated
+        if error is not None:
+            return failed_query(
+                documents, error, "listar os anexos do PNCP (/arquivos)", records, pagination
+            )
+        partial = len(documents) != len(rows) or pagination.truncated
         return ConnectorResult(
             data=documents,
             availability=(
@@ -486,7 +489,13 @@ class PNCPConnector:
             source_urls=unique_urls(records),
             raw_records=records,
             pagination=pagination,
-            diagnostic="partial result: document collection incomplete" if partial else None,
+            diagnostic=(
+                "Arquivo do PNCP com identidade divergente"
+                if conflict
+                else "partial result: document collection incomplete"
+                if partial
+                else None
+            ),
             partial=partial,
         )
 
@@ -494,22 +503,25 @@ class PNCPConnector:
         self, external_id: str, *, item_numbers: set[int] | None = None
     ) -> ConnectorResult[list[RawResult]]:
         """Read published results, optionally scoped to specific item numbers."""
+        from app.services.event_detection.authority import (
+            explicit_nonaward,
+            nonaward_status,
+            nonaward_supplier,
+        )
+
         reference = parse_pncp_external_id(external_id)
         cached_items = self._item_cache.pop(external_id, None)
         if cached_items is not None:
-            item_rows, _, _ = cached_items
+            item_rows, item_error = cached_items
             records: list[RawSourceRecord] = []
-            item_error: Exception | None = None
         else:
             items_path = (
                 f"orgaos/{reference.cnpj}/compras/{reference.year}/{reference.sequence}/itens"
             )
             item_rows, _, records, _, item_error = await self._collect_integration(items_path)
-            if item_error is not None and not records:
-                return failed_result([], item_error)
 
         results: list[RawResult] = []
-        errors: list[Exception] = [item_error] if item_error is not None else []
+        errors: list[Exception] = []
         for item in item_rows:
             if item.get("temResultado") is not True:
                 continue
@@ -536,31 +548,42 @@ class PNCPConnector:
                 errors.append(ConnectorContractError("PNCP result collection truncated"))
             by_ref = self._records_by_ref(result_records)
             for row, row_ref in zip(result_rows, result_refs, strict=True):
-                from app.services.event_detection.authority import nonaward_supplier
-
-                if nonaward_supplier(row.get("nomeRazaoSocialFornecedor")):
+                label = row.get("nomeRazaoSocialFornecedor")
+                if nonaward_supplier(label) and not explicit_nonaward(label):
                     continue  # Retained in the source page; not an award or a transport failure.
-                if not self._has_result_identity(row):
+                if (
+                    not (
+                        self._has_result_identity(row)
+                        or explicit_nonaward(label)
+                        or explicit_nonaward(row.get("situacaoCompraItemResultadoNome"))
+                    )
+                    or to_int(row.get("numeroItem")) != item_number
+                ):
                     errors.append(
-                        ConnectorContractError("PNCP result row without item/supplier identity")
+                        ConnectorContractError("PNCP result with invalid item/supplier identity")
                     )
                     continue
-                results.append(
-                    self._map_result(
-                        row,
-                        external_id,
-                        item,
-                        by_ref[row_ref].endpoint,
-                        source_record_ref=row_ref,
-                    )
+                outcome = self._map_result(
+                    row,
+                    external_id,
+                    item,
+                    by_ref[row_ref].endpoint,
+                    source_record_ref=row_ref,
                 )
+                if (
+                    outcome.is_cancelled
+                    or not nonaward_status(outcome.result_status)
+                    or explicit_nonaward(outcome.result_status)
+                ):
+                    results.append(outcome)
 
-        if not results and errors:
-            result: ConnectorResult[list[RawResult]] = failed_result([], errors[0])
-            result.source_urls = unique_urls(records)
-            result.raw_records = records
-            return result
-        partial = bool(errors)
+        if errors:
+            error = next((e for e in errors if isinstance(e, ConnectorHTTPError)), errors[0])
+            return failed_query(
+                results, error, "listar os resultados do PNCP (/resultados)", records
+            )
+        if item_error is not None:
+            return failed_query(results, item_error, "listar os itens do PNCP (/itens)", records)
         return ConnectorResult(
             data=results,
             availability=(
@@ -568,12 +591,11 @@ class PNCPConnector:
             ),
             source_urls=unique_urls(records),
             raw_records=records,
-            diagnostic="partial result: one or more item results failed" if partial else None,
-            partial=partial,
         )
 
     async def fetch_participants(self, external_id: str) -> ConnectorResult[list[RawParticipant]]:
         """Return only structured awarded suppliers, never inferred bidders."""
+        from app.services.event_detection.authority import nonaward_status, nonaward_supplier
 
         result = await self.fetch_results(external_id)
         participants = [
@@ -594,6 +616,8 @@ class PNCPConnector:
             )
             for item in result.data
             if not item.is_cancelled
+            and not nonaward_status(item.result_status)
+            and not nonaward_supplier(item.supplier_name)
             and is_corporate_identifier(item.supplier_cnpj, item.person_type)
         ]
         availability = result.availability
@@ -605,6 +629,8 @@ class PNCPConnector:
             source_urls=result.source_urls,
             raw_records=result.raw_records,
             pagination=result.pagination,
+            partial=result.partial,
+            http_error_status=result.http_error_status,
             diagnostic=(
                 result.diagnostic
                 or "only awarded legal entities are exposed; this is not a complete bidder list"
@@ -644,7 +670,7 @@ class PNCPConnector:
         truncated = False
         invalid_rows = 0
         page = 1
-        collected_rows = 0
+        sequence = PageSequence("numeroControlePNCPAta")
         max_pages = min(filters.max_pages or _MAX_DETAIL_PAGES, _MAX_DETAIL_PAGES)
         limit = int(setting(self.settings, "crawl_max_records_per_source", 0))
         budget = getattr(self._http, "arp_discovery_budget", None)
@@ -692,7 +718,7 @@ class PNCPConnector:
                     errors.append(exc)
                     break
                 for row in registry_rows:
-                    if not (row.get("numeroControlePNCPAta") or row.get("numeroAtaRegistroPreco")):
+                    if self._registry_identifier(row) is None:
                         invalid_rows += 1
                         continue
                     mapped.append(
@@ -702,22 +728,12 @@ class PNCPConnector:
                     )
                 fetched_pages += 1
                 try:
-                    collected_rows += len(registry_rows)
-                    observed_total_pages = observed_pages(
-                        payload,
-                        page,
-                        row_count=len(registry_rows),
-                        collected_rows=collected_rows,
-                        page_size=page_size,
-                    )
+                    observed_total_pages = sequence.observe(payload, page, registry_rows, page_size)
                 except ConnectorContractError as exc:
                     errors.append(exc)
                     break
-                total_pages += observed_total_pages if page == 1 else 0
-                if page == 1:
-                    total_records += (
-                        to_int(payload.get("totalRegistros")) if isinstance(payload, dict) else None
-                    ) or len(mapped)
+                total_pages = observed_total_pages
+                total_records = sequence.declared_records or sequence.collected
                 has_more = page < observed_total_pages
                 if (
                     (
@@ -747,6 +763,8 @@ class PNCPConnector:
             fetched_pages=fetched_pages,
             truncated=truncated,
         )
+        if errors and isinstance(errors[0], ConnectorHTTPError):
+            return failed_query(mapped, errors[0], "listar as atas do PNCP", records, pagination)
         if mapped:
             partial = bool(errors or truncated or invalid_rows)
             return ConnectorResult(
@@ -802,7 +820,7 @@ class PNCPConnector:
         fetched_pages = 0
         truncated = False
         invalid_rows = 0
-        collected_rows = 0
+        sequence = PageSequence("numeroControlePNCP")
         async with PageWindow(
             concurrency=int(setting(self.settings, "http_max_concurrency", 4)),
             max_pages=min(filters.max_pages or _MAX_DETAIL_PAGES, _MAX_DETAIL_PAGES),
@@ -837,47 +855,22 @@ class PNCPConnector:
                 except ConnectorContractError as exc:
                     errors.append(exc)
                     break
-                invalid_rows += sum(
-                    not bool(
-                        row.get("numeroControlePNCP")
-                        or (
-                            (row.get("orgaoEntidade") or {}).get("cnpj")
-                            and row.get("anoContrato")
-                            and row.get("sequencialContrato")
-                        )
-                    )
-                    for row in rows
-                )
+                valid_rows = [row for row in rows if self._contract_identifier(row)]
+                invalid_rows += len(rows) - len(valid_rows)
                 contracts.extend(
                     self._map_contract(row, response.url).model_copy(
                         update={"source_record_ref": record.record_key}
                     )
-                    for row in rows
-                    if bool(
-                        row.get("numeroControlePNCP")
-                        or (
-                            (row.get("orgaoEntidade") or {}).get("cnpj")
-                            and row.get("anoContrato")
-                            and row.get("sequencialContrato")
-                        )
-                    )
+                    for row in valid_rows
                 )
                 fetched_pages += 1
                 try:
-                    collected_rows += len(rows)
-                    observed_total_pages = observed_pages(
-                        payload,
-                        page,
-                        row_count=len(rows),
-                        collected_rows=collected_rows,
-                        page_size=page_size,
-                    )
+                    observed_total_pages = sequence.observe(payload, page, rows, page_size)
                 except ConnectorContractError as exc:
                     errors.append(exc)
                     break
-                total_pages += observed_total_pages if page == 1 else 0
-                if page == 1:
-                    total_records = pagination_number(payload, "totalRegistros") or len(rows)
+                total_pages = observed_total_pages
+                total_records = sequence.declared_records or sequence.collected
                 has_more = page < observed_total_pages
                 if (
                     page_budget_exhausted(
@@ -907,6 +900,10 @@ class PNCPConnector:
             fetched_pages=fetched_pages,
             truncated=truncated,
         )
+        if errors and isinstance(errors[0], ConnectorHTTPError):
+            return failed_query(
+                contracts, errors[0], "listar os contratos do PNCP", records, pagination
+            )
         if contracts:
             partial = bool(errors or truncated or invalid_rows)
             return ConnectorResult(
@@ -999,10 +996,14 @@ class PNCPConnector:
             )
             for row, ref in valid
         ]
-        if not terms and error is not None:
-            failure: ConnectorResult[list[RawContractTerm]] = failed_result([], error)
-            failure.raw_records, failure.source_urls = records, unique_urls(records)
-            failure.pagination, failure.partial = pagination, True
+        if error is not None:
+            failure = failed_query(
+                terms, error, "listar os termos do PNCP (/termos)", records, pagination
+            )
+            if not terms and failure.http_error_status == 404:
+                # A missing term listing remains unconfirmed until the contract itself
+                # returns 410. Preserve the source status, never a completed absence.
+                failure.availability = DataAvailability.NOT_PUBLISHED
             return failure
         return ConnectorResult(
             data=terms,
@@ -1075,14 +1076,34 @@ class PNCPConnector:
             status=row.get("informativoObservacao"),
         )
 
+    @staticmethod
+    def _contract_identifier(row: dict[str, Any]) -> str | None:
+        control = row.get("numeroControlePNCP")
+        if isinstance(control, str) and control.strip():
+            return control.strip()
+        agency = row.get("orgaoEntidade")
+        cnpj = normalized_identifier(agency.get("cnpj")) if isinstance(agency, dict) else None
+        year = str(row.get("anoContrato") or "").strip()
+        sequence = str(row.get("sequencialContrato") or "").strip()
+        if (
+            not is_corporate_identifier(cnpj)
+            or not re.fullmatch(r"[1-9][0-9]{3}", year)
+            or not re.fullmatch(r"[0-9]+", sequence)
+            or not int(sequence)
+        ):
+            return None
+        return f"{cnpj}:{year}:{int(sequence)}"
+
     def _map_contract(self, row: dict[str, Any], source_url: str) -> RawContract:
         agency = row.get("orgaoEntidade") or {}
         unit = row.get("unidadeOrgao") or {}
-        control = row.get("numeroControlePNCP")
+        external_id = self._contract_identifier(row)
+        if external_id is None:
+            raise ConnectorContractError("PNCP contract without a complete identity")
+        control = str(row.get("numeroControlePNCP") or "").strip()
         agency_cnpj = normalized_identifier(agency.get("cnpj"))
         year = to_int(row.get("anoContrato"))
         sequence = row.get("sequencialContrato")
-        external_id = str(control or f"{agency_cnpj}:{year}:{sequence}")
         return RawContract(
             source=self.name,
             source_updated_at=to_datetime(row.get("dataAtualizacao"), self.timezone),
@@ -1257,12 +1278,26 @@ class PNCPConnector:
             return amparo
         return row.get("amparoLegalNome")
 
+    @staticmethod
+    def _registry_identifier(row: dict[str, Any]) -> str | None:
+        return entity_identifier(
+            "ata",
+            row.get("numeroControlePNCPAta"),
+            normalized_identifier(row.get("cnpjOrgao")),
+            row.get("codigoUnidadeOrgao"),
+            to_int(row.get("anoAta")),
+            row.get("numeroAtaRegistroPreco"),
+            row.get("numeroControlePNCPCompra"),
+        )
+
     def _map_price_registry(self, row: dict[str, Any], source_url: str) -> RawPriceRegistry:
         control = row.get("numeroControlePNCPAta")
         agency_cnpj = normalized_identifier(row.get("cnpjOrgao"))
         year = to_int(row.get("anoAta"))
         registry_number = row.get("numeroAtaRegistroPreco")
-        external_id = str(control or f"{agency_cnpj}:{year}:{registry_number}")
+        external_id = self._registry_identifier(row)
+        if external_id is None:
+            raise ConnectorContractError("PNCP registry without complete identity")
         cancelled = bool(row.get("cancelado")) or bool(row.get("dataCancelamento"))
         return RawPriceRegistry(
             source=self.name,
@@ -1303,6 +1338,8 @@ class PNCPConnector:
         number = row.get("numeroItem")
         return RawProcurementItem(
             source=self.name,
+            source_updated_at=to_datetime(row.get("dataAtualizacao"), self.timezone),
+            source_update_field="dataAtualizacao" if row.get("dataAtualizacao") else None,
             source_url=source_url,
             source_record_ref=source_record_ref,
             raw_payload=row,
@@ -1332,6 +1369,8 @@ class PNCPConnector:
         external_key = sequence if sequence is not None else self._row_digest(row)[:16]
         return RawDocument(
             source=self.name,
+            source_updated_at=to_datetime(row.get("dataAtualizacao"), self.timezone),
+            source_update_field="dataAtualizacao" if row.get("dataAtualizacao") else None,
             source_url=source_url,
             source_record_ref=source_record_ref,
             raw_payload=row,
@@ -1341,7 +1380,7 @@ class PNCPConnector:
             title=row.get("titulo"),
             download_url=download_url,
             published_at=to_datetime(row.get("dataPublicacaoPncp"), self.timezone),
-            active=row.get("statusAtivo") is not False,
+            active=row["statusAtivo"] if isinstance(row.get("statusAtivo"), bool) else None,
         )
 
     def _map_result(
@@ -1365,6 +1404,8 @@ class PNCPConnector:
         )
         return RawResult(
             source=self.name,
+            source_updated_at=to_datetime(row.get("dataAtualizacao"), self.timezone),
+            source_update_field="dataAtualizacao" if row.get("dataAtualizacao") else None,
             source_url=source_url,
             source_record_ref=source_record_ref,
             raw_payload=row,
@@ -1406,7 +1447,18 @@ class PNCPConnector:
         error: Exception | None = None
         total_pages: int | None = None
         total_records: int | None = None
-        seen_hashes: set[str] = set()
+        operation = path.rsplit("/", 1)[-1]
+        fields, keys = {
+            "itens": (("numeroItem",), ("itens",)),
+            "arquivos": (("sequencialDocumento",), ("documentos", "arquivos")),
+            "resultados": (
+                ("numeroItem", "sequencialResultado"),
+                ("listaResultados", "resultados"),
+            ),
+            "termos": (("sequencialTermoContrato",), ("termos",)),
+        }.get(operation, ((), ()))
+        sequence = PageSequence(*fields)
+        truncated = False
         async with PageWindow(
             concurrency=int(setting(self.settings, "http_max_concurrency", 4)),
             max_pages=_MAX_DETAIL_PAGES,
@@ -1423,43 +1475,18 @@ class PNCPConnector:
                     error = exc
                     break
                 record = source_record(self.name, response)
-                if record.response_hash in seen_hashes:
-                    error = ConnectorContractError(
-                        f"PNCP detail endpoint repeated page {page}",
-                        url=response.url,
-                    )
-                    break
-                seen_hashes.add(record.response_hash)
                 records.append(record)
                 try:
                     page_rows = list_payload(
-                        response.payload,
-                        "data",
-                        "itens",
-                        "documentos",
-                        "listaResultados",
-                        "resultados",
-                        "termos",
-                        operation="PNCP integration detail",
+                        response.payload, "data", *keys, operation=f"PNCP {operation}"
                     )
+                    total_pages = sequence.observe(response.payload, page, page_rows, page_size)
+                    total_records = sequence.declared_records
                 except ConnectorContractError as exc:
                     error = exc
                     break
                 rows.extend(page_rows)
                 row_refs.extend(record.record_key for _ in page_rows)
-                try:
-                    total_pages = observed_pages(
-                        response.payload,
-                        page,
-                        row_count=len(page_rows),
-                        collected_rows=len(rows),
-                        page_size=page_size,
-                    )
-                    if isinstance(response.payload, dict):
-                        total_records = to_int(response.payload.get("totalRegistros"))
-                except ConnectorContractError as exc:
-                    error = exc
-                    break
                 has_more = page < total_pages
                 if not has_more:
                     break
@@ -1473,6 +1500,7 @@ class PNCPConnector:
                     )
                     and not window.has_pending
                 ):
+                    truncated = True
                     error = ConnectorContractError(
                         f"PNCP detail exceeded {_MAX_DETAIL_PAGES} pages",
                         url=response.url,
@@ -1483,6 +1511,8 @@ class PNCPConnector:
             source_record(self.name, response) for response in window.unconsumed_responses()
         )
 
+        if sequence.duplicate and error is None:
+            error = ConnectorContractError("PNCP detail repeated a record identity")
         pagination = PaginationInfo(
             page=1,
             page_size=page_size,
@@ -1492,7 +1522,7 @@ class PNCPConnector:
                 max(total_pages - len(records), 0) if total_pages is not None else None
             ),
             fetched_pages=len(records),
-            truncated=error is not None and bool(records),
+            truncated=truncated,
         )
         return rows, row_refs, records, pagination, error
 
@@ -1512,15 +1542,35 @@ class PNCPConnector:
         return hashlib.sha256(encoded).hexdigest()
 
     @staticmethod
-    def _has_procurement_identity(row: dict[str, Any]) -> bool:
-        if row.get("numeroControlePNCP"):
-            return True
+    def _procurement_identity(row: dict[str, Any]) -> PNCPReference | None:
+        """Every published component must agree with the official control number."""
         agency = row.get("orgaoEntidade") or {}
-        return bool(
-            normalized_identifier(agency.get("cnpj"))
-            and to_int(row.get("anoCompra")) is not None
-            and to_int(row.get("sequencialCompra")) is not None
-        )
+        if not isinstance(agency, dict):
+            return None
+        cnpj = normalized_identifier(agency.get("cnpj"))
+        year = to_int(str(row.get("anoCompra")))
+        sequence = to_int(str(row.get("sequencialCompra")))
+        control = str(row.get("numeroControlePNCP") or "").strip()
+        if control:
+            match = _CONTROL_NUMBER.fullmatch(control)
+            if match is None or match.group("kind") != "1":
+                return None
+            reference = parse_pncp_external_id(control)
+            if (
+                (agency.get("cnpj") not in (None, "") and cnpj != reference.cnpj)
+                or (row.get("anoCompra") not in (None, "") and year != reference.year)
+                or (
+                    row.get("sequencialCompra") not in (None, "") and sequence != reference.sequence
+                )
+            ):
+                return None
+            return reference
+        if not cnpj or year is None or sequence is None:
+            return None
+        try:
+            return parse_pncp_external_id(f"{cnpj}:{year}:{sequence}")
+        except ValueError:
+            return None
 
     @staticmethod
     def _has_item_identity(row: dict[str, Any]) -> bool:

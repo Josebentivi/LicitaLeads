@@ -198,6 +198,7 @@ class MunicipalPaymentIngestionService:
             "year": year,
             "company_cnpj": company_cnpj,
             "include_details": include,
+            "resume_automatically": resume_automatically,
         }
         if run_id is None and resume_automatically:
             batch_id = await latest_limited_batch(self.session_factory, collection_filters)
@@ -326,9 +327,8 @@ class MunicipalPaymentIngestionService:
             payments = await coordinator.payment_slice(connector_name, pending_payments, limit)
             if limit and len(pending_payments) > limit:
                 summary.diagnostic = (
-                    (summary.diagnostic + "; " if summary.diagnostic else "")
-                    + f"limite atingido; {len(pending_payments) - len(payments)} pagamento(s) pendentes"
-                )
+                    summary.diagnostic + "; " if summary.diagnostic else ""
+                ) + f"limite atingido; {len(pending_payments) - limit} pagamento(s) pendentes"
                 result = result.model_copy(update={"partial": True})
 
             await self._set_run_progress(

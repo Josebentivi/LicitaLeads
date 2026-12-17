@@ -62,18 +62,27 @@ Se o Python 3.12 não estiver disponível, o launcher oferece a instalação via
 OneDrive), o launcher move a `.venv` e o banco SQLite para o disco local
 (`%LOCALAPPDATA%\LicitaLeads\`), porque o pip e o SQLite travam nessas unidades
 virtuais; na primeira vez, um banco existente na pasta do repositório é
-migrado automaticamente. Se o banco estiver corrompido (por exemplo, por ter
-sido sincronizado com a aplicação aberta), o launcher tenta recuperá-lo pelas
-páginas legíveis; quando não é possível, preserva o arquivo como
-`*.corrupt-<data>` e cria um banco novo. O `.env` é por máquina (não vai para o
-Git): rode o diagnóstico para ver os valores efetivos e o caminho do banco:
+migrado automaticamente. O `.env` é por máquina e fica fora do Git. O diagnóstico
+mostra os valores efetivos e o caminho do banco.
 
 ```powershell
 python scripts\launcher.py --check
 ```
 
+Com o esquema SQLite atualizado, o painel abre para consulta enquanto a
+verificação completa roda em segundo plano. Um aviso indica quando as gravações
+estão bloqueadas. Após a aprovação, os controles são liberados sem recarregar
+a página e o agendador pode iniciar. Se houver falha, preserve o arquivo e
+consulte o [guia de operação](docs/operacao.md#tempo-de-abertura-e-integridade-do-sqlite).
+
+Em bancos SQLite a partir de 64 MiB, a abertura pode reutilizar por até sete
+dias uma verificação completa bem-sucedida se o arquivo continuar inalterado.
+Use `iniciar.bat --verify-db` com o aplicativo fechado para forçar nova leitura.
+Veja [os critérios de reutilização](docs/operacao.md#tempo-de-abertura-e-integridade-do-sqlite).
+
 `scripts\launcher.py` também aceita `--venv CAMINHO`, `--repair` (recria a
-`.venv`), `--reinstall`, `--upgrade-pip`, `--no-browser` e `--no-scheduler`.
+`.venv` e tenta recuperar o SQLite offline), `--reinstall`, `--upgrade-pip`,
+`--no-browser` e `--no-scheduler`.
 As dependências de desenvolvimento e OCR são instaladas por padrão; use
 `--no-dev` e/ou `--no-ocr` para uma instalação mínima.
 

@@ -127,6 +127,10 @@ class ConnectorResult[T](BaseModel):
     collected_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     pagination: PaginationInfo | None = None
     diagnostic: str | None = None
+    # A failed HTTP request can follow pages of usable data in the same operation.
+    http_error_status: int | None = None
+    # A conflicting detail invalidates the bundle, unlike a temporary outage.
+    detail_conflict: Literal["identity", "version"] | None = None
     partial: bool = False
     unsupported_modalities: list[str] = Field(default_factory=list)
     unclassified_modality_rows: int = 0
@@ -141,7 +145,10 @@ class ConnectorResult[T](BaseModel):
     def is_complete(self) -> bool:
         """Only a successful, fully collected operation can retract facts."""
 
-        if self.availability not in {DataAvailability.AVAILABLE, DataAvailability.EMPTY}:
+        if self.http_error_status is not None or self.availability not in {
+            DataAvailability.AVAILABLE,
+            DataAvailability.EMPTY,
+        }:
             return False
         pagination = self.pagination
         return not self.partial and not (

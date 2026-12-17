@@ -630,7 +630,7 @@ async def test_municipal_provenance_uses_each_response(
         source="municipal:imperatriz",
         endpoint="https://transparencia.test/list",
         request_parameters={"pagina": 1},
-        raw_payload=[{"CODIGO": "1"}],
+        raw_payload=[{"CODIGO": "1", "NOMEFOR": "Fornecedor A"}],
         http_status=200,
         collected_at=datetime.now(UTC),
     )
@@ -638,7 +638,7 @@ async def test_municipal_provenance_uses_each_response(
         source="municipal:imperatriz",
         endpoint="https://transparencia.test/detail",
         request_parameters={"empenho": "2"},
-        raw_payload=[{"EMPENHO": "2"}],
+        raw_payload=[{"EMPENHO": "2", "FORNECEDOR": "Fornecedor B"}],
         http_status=200,
         collected_at=datetime.now(UTC),
     )
@@ -647,6 +647,7 @@ async def test_municipal_provenance_uses_each_response(
             source="municipal:imperatriz",
             source_record_ref=first.record_key,
             external_id="aggregate-1",
+            supplier_name="Fornecedor A",
             amount=Decimal("10.00"),
             phase="pago_agregado",
             commitment_number="1",
@@ -656,6 +657,7 @@ async def test_municipal_provenance_uses_each_response(
             source="municipal:imperatriz",
             source_record_ref=second.record_key,
             external_id="detail-2",
+            supplier_name="Fornecedor B",
             amount=Decimal("20.00"),
             phase="pago",
             commitment_number="2",
@@ -678,6 +680,7 @@ async def test_municipal_provenance_uses_each_response(
     assert len(stored) == 2
     assert sources[stored[0].source_record_id].endpoint.endswith("/list")
     assert sources[stored[1].source_record_id].endpoint.endswith("/detail")
+    assert all(row.requires_manual_review and row.contract_id is None for row in stored)
 
 
 @pytest.mark.asyncio

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import unicodedata
 from datetime import UTC, date, datetime, time
@@ -79,6 +81,14 @@ def combine_discoveries(results: list[ConnectorResult[Any]]) -> ConnectorResult[
         raw_records=[raw for result in results for raw in result.raw_records],
         source_urls=list(dict.fromkeys(url for result in results for url in result.source_urls)),
         partial=incomplete,
+        http_error_status=next(
+            (
+                result.http_error_status
+                for result in supported
+                if result.http_error_status is not None
+            ),
+            None,
+        ),
         diagnostic="; ".join(result.diagnostic for result in supported if result.diagnostic)
         or None,
         unsupported_modalities=unsupported,
@@ -157,6 +167,36 @@ def failed_result[T](empty_data: T, exc: Exception) -> ConnectorResult[T]:
         availability=error_availability(exc),
         diagnostic=error_diagnostic(exc),
     )
+
+
+def failed_query[T](
+    data: T,
+    error: Exception,
+    operation: str,
+    records: list[RawSourceRecord] | None = None,
+    pagination: PaginationInfo | None = None,
+) -> ConnectorResult[T]:
+    """Keep prior successful pages without treating an HTTP failure as a page limit."""
+    result = failed_result(data, error)
+    result.partial = True
+    result.raw_records = records or []
+    result.source_urls = unique_urls(result.raw_records)
+    result.pagination = pagination
+    if data:
+        result.availability = DataAvailability.AVAILABLE
+    elif result.availability is not DataAvailability.ACCESS_RESTRICTED:
+        result.availability = DataAvailability.TEMPORARY_ERROR
+    if isinstance(error, ConnectorHTTPError):
+        result.http_error_status = error.status_code
+        # Only the page number belongs in the diagnostic. Never copy response bodies
+        # or the complete query string into operator-facing errors.
+        page = httpx.URL(error.url).params.get("pagina", "")
+        position = f", página {page}" if page.isdecimal() else ""
+        prefix = "temporary official source error: " if 500 <= error.status_code < 600 else ""
+        result.diagnostic = f"{prefix}HTTP {error.status_code} ao {operation}{position}."
+    elif data:
+        result.diagnostic = f"partial result: {result.diagnostic}"
+    return result
 
 
 def normalized_text(value: Any) -> str:
@@ -277,6 +317,20 @@ def unique_urls(records: list[RawSourceRecord]) -> list[str]:
     return list(dict.fromkeys(record.endpoint for record in records))
 
 
+def entity_identifier(kind: str, control: Any, *components: Any) -> str | None:
+    """Prefer the official key. A complete fallback is local and never a PNCP code."""
+    if isinstance(control, str) and control.strip():
+        return control.strip()
+    if not all(
+        isinstance(value, (int, str)) and not isinstance(value, bool) and str(value).strip()
+        for value in components
+    ):
+        return None
+    parts = [str(value).strip().upper() for value in components]
+    digest = hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
+    return f"composite:{kind}:{digest}"
+
+
 def list_payload(payload: Any, *keys: str, operation: str = "response") -> list[dict[str, Any]]:
     """Return rows only for a recognized envelope.
 
@@ -289,6 +343,20 @@ def list_payload(payload: Any, *keys: str, operation: str = "response") -> list[
             raise ConnectorContractError(f"{operation}: collection contains a non-object row")
         return payload
     if isinstance(payload, dict):
+        collection_names = {
+            "data",
+            "resultado",
+            "itens",
+            "arquivos",
+            "documentos",
+            "listaResultados",
+            "resultados",
+            "termos",
+        }
+        if sum(key in payload for key in keys) > 1 or any(
+            isinstance(payload.get(key), list) for key in collection_names.difference(keys)
+        ):
+            raise ConnectorContractError(f"{operation}: conflicting collection fields")
         for key in keys:
             if key in payload:
                 value = payload[key]
@@ -344,6 +412,67 @@ def observed_pages(
         if observed <= page and records is not None and records != collected_rows:
             raise ConnectorContractError("final collection does not match totalRegistros")
     return observed
+
+
+class PageSequence:
+    """Keep authoritative counts separate from estimates for one paged query."""
+
+    def __init__(self, *identity_fields: str) -> None:
+        self.identity_fields = identity_fields
+        self.declared_pages: int | None = None
+        self.declared_records: int | None = None
+        self.collected = 0
+        self._seen: set[bytes | tuple[str, ...]] = set()
+        self.duplicate = False
+
+    def observe(self, payload: Any, page: int, rows: list[dict[str, Any]], page_size: int) -> int:
+        for field in ("numeroPagina", "pagina"):
+            number = pagination_number(payload, field)
+            if number is not None and number != page:
+                raise ConnectorContractError("official response has an unexpected page number")
+        total = pagination_number(payload, "totalPaginas")
+        remaining = pagination_number(payload, "paginasRestantes")
+        records = pagination_number(payload, "totalRegistros")
+        if total is None and remaining is not None:
+            total = page + remaining
+        if total is not None:
+            if self.declared_pages is not None and total != self.declared_pages:
+                raise ConnectorContractError("official response changed totalPaginas")
+            self.declared_pages = total
+        if records is not None:
+            if self.declared_records is not None and records != self.declared_records:
+                raise ConnectorContractError("official response changed totalRegistros")
+            self.declared_records = records
+        if not rows and page > 1 and self.declared_pages is not None:
+            raise ConnectorContractError("official response omitted a promised page")
+        count = observed_pages(
+            {
+                "totalPaginas": self.declared_pages,
+                "paginasRestantes": remaining,
+                "totalRegistros": self.declared_records,
+            },
+            page,
+            row_count=len(rows),
+            collected_rows=self.collected + len(rows),
+            page_size=page_size,
+        )
+        keys: set[bytes | tuple[str, ...]] = set()
+        for row in rows:
+            key: bytes | tuple[str, ...]
+            if self.identity_fields and all(
+                row.get(k) not in (None, "") for k in self.identity_fields
+            ):
+                key = tuple(str(row[k]).strip() for k in self.identity_fields)
+            else:
+                key = hashlib.sha256(json.dumps(row, sort_keys=True, default=str).encode()).digest()
+            if key in self._seen:
+                raise ConnectorContractError("official response repeated a record identity")
+            if self.identity_fields and key in keys:
+                self.duplicate = True
+            keys.add(key)
+        self._seen.update(keys)
+        self.collected += len(rows)
+        return count
 
 
 def repeated_page(records: list[RawSourceRecord], current: RawSourceRecord) -> bool:

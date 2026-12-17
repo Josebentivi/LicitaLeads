@@ -25,6 +25,28 @@ armazenamento temporários. LLM, contatos, OCR geral e contratos live ficam
 desabilitados; o cenário OCR habilita somente o executável local e fontes
 controladas são injetadas exclusivamente por `tests/support`.
 
+## Limpeza automática
+
+O painel e o pytest iniciado pelo terminal criam uma pasta privada por execução.
+Os bancos de teste, as pastas de `tmp_path`, as cópias de documentos e os
+arquivos temporários dos processos filhos ficam nessa área. O painel também
+isola os caches do Ruff e do mypy. Os arquivos de progresso, JUnit interno e
+cobertura intermediária permanecem disponíveis até a leitura dos resultados.
+
+Ao terminar, inclusive após falha, cancelamento ou tempo esgotado, o executor
+libera os recursos e remove a pasta que criou. Se o Windows ainda estiver
+liberando um arquivo, a limpeza faz novas tentativas breves. Se a pasta tiver
+sido substituída ou continuar bloqueada, o executor registra um aviso.
+O sistema não varre a pasta temporária do Windows. Uma queda de energia ou
+encerramento forçado de todos os processos pode deixar resíduos.
+
+O relatório atual, as versões rápida e completa e o histórico do painel ficam
+fora da área descartável. Pelo terminal, os relatórios solicitados com
+`--junitxml` também permanecem no destino escolhido. Ao informar `--basetemp`,
+o LicitaLead reserva uma subpasta exclusiva nesse local e preserva o conteúdo
+que já existia ali. A limpeza não apaga pastas de outras execuções nem o
+cache compartilhado do driver do navegador.
+
 ## Preparação
 
 Use Python 3.12 do launcher com dependências de desenvolvimento/OCR. O launcher

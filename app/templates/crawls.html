@@ -9,6 +9,9 @@
   </div>
 </div>
 
+{% if collection_scheduler.paused or not collection_scheduler.enabled %}
+<p class="notice" role="status">Agendamento de coletas {{ 'pausado' if collection_scheduler.paused else 'desativado' }}. Documentos pendentes não serão processados automaticamente enquanto o agendamento estiver parado.</p>
+{% endif %}
 <details class="panel collection-scope" id="escopo">
   <summary>Escopo da próxima coleta · {{ selected_uf }} · {{ period.label }}</summary>
   <div class="filters" data-collection-period>

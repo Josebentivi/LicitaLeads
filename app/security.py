@@ -6,7 +6,7 @@ import asyncio
 from urllib.parse import urlsplit
 
 from starlette.datastructures import Headers, MutableHeaders
-from starlette.responses import PlainTextResponse
+from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 _UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -34,6 +34,21 @@ class ShutdownAdmissionMiddleware:
             return
         from app.runtime_control import shutdown_requested
         from app.services.application_shutdown import track_mutation
+
+        phase = getattr(scope["app"].state, "integrity_phase", "ready")
+        if phase != "ready":
+            message = (
+                "Verificação do banco em andamento. Aguarde para salvar alterações."
+                if phase == "checking"
+                else "Integridade do banco não confirmada. Gravações bloqueadas."
+            )
+            response: Response
+            if scope.get("path", "").startswith("/api/"):
+                response = JSONResponse({"detail": message, "phase": phase}, status_code=503)
+            else:
+                response = PlainTextResponse(message, status_code=503)
+            await response(scope, receive, send)
+            return
 
         if shutdown_requested():
             await PlainTextResponse("Aplicação em encerramento", status_code=503)(

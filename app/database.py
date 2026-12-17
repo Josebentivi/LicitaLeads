@@ -58,9 +58,11 @@ def _ensure_sqlite_parent(database_url: str) -> None:
 def _apply_sqlite_pragmas(dbapi_connection: Any, connection_record: Any) -> None:
     """Enable integrity and bounded locking behavior on each SQLite connection."""
 
-    del connection_record
     cursor = dbapi_connection.cursor()
     try:
+        if connection_record.info.get("startup_readonly"):
+            cursor.execute("PRAGMA query_only=ON")
+            return
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.execute("PRAGMA busy_timeout=30000")
         cursor.execute("PRAGMA synchronous=NORMAL")
@@ -68,6 +70,33 @@ def _apply_sqlite_pragmas(dbapi_connection: Any, connection_record: Any) -> None
         cursor.execute("PRAGMA journal_mode=WAL")
     finally:
         cursor.close()
+
+
+class ReadOnlyStartup:
+    """Open the API pool in native SQLite read-only mode during validation."""
+
+    def __init__(self, target: AsyncEngine, path: Path):
+        self.engine = target
+        self.uri = path.resolve().as_uri() + "?mode=ro"
+        self.active = False
+
+    def _connect(self, dialect, record, args, parameters):
+        record.info["startup_readonly"] = True
+        # Do not mutate SQLAlchemy's shared arguments for subsequent connections.
+        return dialect.connect(self.uri, **{**parameters, "uri": True})
+
+    async def protect(self) -> None:
+        if not self.active:
+            event.listen(self.engine.sync_engine, "do_connect", self._connect)
+            self.active = True
+            await self.engine.dispose()
+
+    async def release(self) -> None:
+        if self.active:
+            # Checked-out readers finish on the old pool and can never become writers.
+            await self.engine.dispose()
+            event.remove(self.engine.sync_engine, "do_connect", self._connect)
+            self.active = False
 
 
 def create_database_engine(database_url: str, *, echo: bool = False) -> AsyncEngine:

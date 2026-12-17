@@ -78,6 +78,13 @@ body.sidebar-collapsed .sidebar-foot { justify-content: center; padding-left: 0;
 .topbar-actions svg { width: 1.05rem; height: 1.05rem; stroke: currentColor; stroke-width: 1.8; fill: none; stroke-linejoin: round; stroke-linecap: round; }
 .topbar-opportunities { color: var(--brand); font-size: .9rem; font-weight: 650; text-decoration: none; }
 .topbar-opportunities:hover, .topbar-opportunities[aria-current] { text-decoration: underline; text-underline-offset: .25rem; }
+.integrity-banner { background: #fff3d6; border-left: .3rem solid var(--accent); border-radius: .5rem; color: #62420a; line-height: 1.5; margin: 0 0 1.25rem; padding: .8rem 1rem; }
+.integrity-banner strong { display: block; }
+.integrity-banner[role="alert"] { background: #f7e4df; border-color: var(--danger); color: #812c24; }
+body[data-integrity-phase] [data-integrity-blocked] { cursor: not-allowed; opacity: .65; }
+@media (scripting: none) {
+  body[data-integrity-phase] main form[method="post" i]:not([action="/application/shutdown"]) :is(button:not([type]), button[type="submit"], input[type="submit"], input[type="image"]) { display: none; }
+}
 .mobile-menu { display: none; }
 .mobile-brand { color: var(--brand); display: none; font-weight: 800; text-decoration: none; }
 .sidebar-overlay { background: rgba(8, 47, 52, 0.45); border: 0; display: none; inset: 0; padding: 0; position: fixed; z-index: 40; }

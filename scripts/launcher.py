@@ -32,7 +32,20 @@ from typing import IO
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
-from app.runtime_control import SHUTDOWN_SECONDS, OwnedRuntime, atomic_json  # noqa: E402
+from app.runtime_control import (  # noqa: E402
+    SHUTDOWN_SECONDS,
+    OwnedRuntime,
+    RuntimeChannel,
+    atomic_json,
+    local_application_dir,
+    local_scheduler_log,
+)
+from app.sqlite_integrity import (  # noqa: E402
+    database_signature,
+    integrity_receipt,
+    recent_check,
+    verify_database,
+)
 
 LAUNCHER_PATH = Path(__file__).resolve()
 SCHEDULER_LOG = REPO_ROOT / "data" / "scheduler.log"
@@ -223,10 +236,7 @@ def _is_synced_location(root: Path) -> bool:
 def _local_venv_fallback() -> Path:
     """Return a virtual environment path on the local disk."""
 
-    base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME")
-    if base:
-        return Path(base) / "LicitaLeads" / "venv"
-    return Path.home() / ".local" / "share" / "licitaleads" / "venv"
+    return local_application_dir() / "venv"
 
 
 def _default_venv_dir() -> Path:
@@ -263,22 +273,23 @@ def _relative_sqlite_filename(database_url: str) -> str | None:
     return path.name
 
 
-def _sqlite_integrity_ok(path: Path) -> bool:
-    """Return True when SQLite can read the database without corruption.
-
-    A locked database is treated as usable: another process may be writing it
-    and the caller must never quarantine a database that is simply in use.
-    """
-
+def _sqlite_integrity_ok(path: Path, *, reuse_verified: bool = False) -> bool:
+    """Offline copy and repair require positive evidence before replacing a database."""
     if not path.exists():
         return False
-    try:
-        with closing(sqlite3.connect(str(path), timeout=15)) as connection:
-            connection.execute("PRAGMA query_only=ON")
-            row = connection.execute("PRAGMA quick_check").fetchone()
-    except sqlite3.Error as exc:
-        return "locked" in str(exc).casefold()
-    return bool(row) and row[0] == "ok"
+    signature = database_signature(path)
+    if reuse_verified and signature and recent_check(integrity_receipt(path), signature):
+        try:
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                db.execute("SELECT count(*) FROM sqlite_schema").fetchone()
+        except sqlite3.Error as exc:
+            raise LauncherError("Falha ao abrir o SQLite. Banco preservado.") from exc
+        if database_signature(path) == signature:
+            return True
+    phase = verify_database(path, threading.Event())
+    if phase not in ("ready", "failed"):
+        raise LauncherError("Nao foi possivel verificar o SQLite. Banco preservado.")
+    return phase == "ready"
 
 
 def _recover_with_cli(source: Path, destination: Path) -> bool:
@@ -359,14 +370,16 @@ def _quarantine_database(path: Path) -> Path | None:
     return target
 
 
-def _repair_local_database(path: Path) -> str | None:
+def _repair_local_database(path: Path, *, force_check: bool = False) -> str | None:
     """Recover or quarantine an unusable SQLite database before startup."""
 
-    if not path.exists() or _sqlite_integrity_ok(path):
+    if not path.exists() or _sqlite_integrity_ok(path, reuse_verified=not force_check):
         return None
     recovered = path.with_name(path.name + ".recovered")
     if _recover_sqlite(path, recovered):
         quarantined = _quarantine_database(path)
+        if quarantined is None:
+            raise LauncherError("Nao foi possivel preservar o original. Banco recuperado separado.")
         try:
             recovered.replace(path)
         except OSError:
@@ -903,10 +916,10 @@ def _start_browser_thread(host: str, port: int, base_url: str, *, timeout: float
     def worker() -> None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if _probe_health(host, port):
+            if _probe_health(host, port, timeout=0.5):
                 webbrowser.open(base_url)
                 return
-            time.sleep(0.5)
+            time.sleep(0.2)
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -1043,14 +1056,35 @@ class _Scheduler:
     """Own the optional scheduler process and stop it with the launcher."""
 
     def __init__(self) -> None:
+        self.pending: tuple[Path, Mapping[str, str]] | None = None
         self.process: subprocess.Popen[bytes] | None = None
+        self.log_path = SCHEDULER_LOG
         self.log: IO[bytes] | None = None
         self.job: object | None = None
         self.stopped = False
 
+    def start_if_ready(self, channel: RuntimeChannel) -> None:
+        """Only the API of this instance may release the scheduler after recovery."""
+        if not self.pending or self.stopped:
+            return
+        status = channel.read("startup")
+        if status.get("instance") != channel.instance or status.get("phase") != "ready":
+            return
+        if channel.requested:
+            return
+        python, environment = self.pending
+        self.pending = None
+        try:
+            self.start(python, env=environment)
+        except OSError:
+            self.stop()
+            print("Aviso: nao foi possivel iniciar o scheduler.", file=sys.stderr)
+            return
+        print(f"Scheduler iniciado em segundo plano (log: {self.log_path}).")
+
     def start(self, venv_python: Path, *, env: Mapping[str, str] | None = None) -> None:
-        SCHEDULER_LOG.parent.mkdir(parents=True, exist_ok=True)
-        self.log = SCHEDULER_LOG.open("ab")
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.log = self.log_path.open("ab")
         flags = 0
         if os.name == "nt":
             flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
@@ -1077,9 +1111,23 @@ class _Scheduler:
                 self.process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 self.process.kill()
-        if self.process is not None and _read_scheduler_pid() == self.process.pid:
-            with suppress(OSError):
-                SCHEDULER_PID.unlink()
+        if self.process is not None:
+            # A synced drive may briefly hold the PID file open. Check ownership
+            # on every attempt so a subsequent launcher's marker is preserved.
+            for delay in (0, 0.1, 0.25, 0.5):
+                if delay:
+                    time.sleep(delay)
+                try:
+                    if SCHEDULER_PID.read_text(encoding="utf-8").strip() != str(self.process.pid):
+                        break
+                    SCHEDULER_PID.unlink()
+                    break
+                except FileNotFoundError:
+                    break
+                except OSError:
+                    continue
+            else:
+                print("Aviso: falha ao limpar o arquivo scheduler.pid.", file=sys.stderr)
         if self.log is not None:
             self.log.close()
 
@@ -1129,6 +1177,7 @@ def _wait_for_server(
     complete_at: float | None = None
     deadline: float | None = None
     previous_state: tuple[str, tuple[str, ...], bool] | None = None
+    read_only = False
     while True:
         if deadline is None:
             request = channel.read("request")
@@ -1137,10 +1186,13 @@ def _wait_for_server(
                 requested_at, (int, float)
             ):
                 deadline = float(requested_at) + SHUTDOWN_SECONDS
+                read_only = request.get("read_only") is True
         running = process.poll() is None
         if deadline is None:
             if not running:
                 break
+            if scheduler is not None:
+                scheduler.start_if_ready(channel)
         else:
             stopped = (
                 scheduler is None
@@ -1181,7 +1233,10 @@ def _wait_for_server(
     if deadline is not None:
         receipt = channel.receipt()
         incomplete = not receipt.get("cleanup_complete", False)
-        atomic_json(channel.receipt_path, {**receipt, "forced": forced, "finished_at": time.time()})
+        if not read_only or receipt.get("instance") == channel.instance:
+            atomic_json(
+                channel.receipt_path, {**receipt, "forced": forced, "finished_at": time.time()}
+            )
         print(
             "Aplicacao encerrada."
             + (f" Encerramento forcado: {', '.join(forced)}." if forced else "")
@@ -1318,7 +1373,12 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         description="Prepara o ambiente e inicia o LicitaLead Monitor localmente.",
     )
     parser.add_argument("--check", action="store_true", help="apenas diagnostico, sem alteracoes")
-    parser.add_argument("--repair", action="store_true", help="apaga e recria a .venv")
+    parser.add_argument(
+        "--verify-db", action="store_true", help="forca verificacao do SQLite em segundo plano"
+    )
+    parser.add_argument(
+        "--repair", action="store_true", help="recria a .venv e tenta recuperar o SQLite offline"
+    )
     parser.add_argument(
         "--reinstall",
         action="store_true",
@@ -1444,18 +1504,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 print(f"[ok] Tesseract encontrado em {tesseract}")
 
-        if args.dev:
-            prepared = subprocess.run(
-                [str(venv_python), "-m", "app.cli", "prepare-test-browser"],
-                cwd=REPO_ROOT,
-                check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            if prepared.returncode:
-                print(
-                    "Aviso: jornadas de navegador pendentes; use prepare-test-browser para preparar o driver."
-                )
-
         env_created = _ensure_env_file()
         if env_created and sys.stdin.isatty():
             _edit_env_file(REPO_ROOT / ".env")
@@ -1465,24 +1513,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         port = int(str(settings.get("port", 8000)))
         base_url = f"http://{_browser_host(host)}:{port}"
 
-        if _probe_health(host, port):
-            print(f"A aplicacao ja esta em execucao em {base_url}.")
-            if not args.no_browser:
-                webbrowser.open(base_url)
-            return 0
         if _port_in_use(host, port):
+            if _probe_health(host, port):
+                print(f"A aplicacao ja esta em execucao em {base_url}.")
+                if not args.no_browser:
+                    webbrowser.open(base_url)
+                return 0
             raise LauncherError(
                 f"a porta {port} esta ocupada por outro programa. "
                 "Ajuste APP_PORT no .env ou encerre o outro programa."
             )
+
+        if args.dev:
+            prepared = subprocess.run(
+                [str(venv_python), str(REPO_ROOT / "app" / "services" / "test_browser.py")],
+                cwd=REPO_ROOT,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if prepared.returncode:
+                print(
+                    "Aviso: jornadas de navegador pendentes; use prepare-test-browser para preparar o driver."
+                )
 
         override, database_notice = _database_override(settings, migrate=True)
         if database_notice:
             print(database_notice)
         database_url = str(override.get("DATABASE_URL", settings.get("database_url", "")))
         database_path = _sqlite_database_path(database_url, REPO_ROOT)
-        if database_path is not None:
-            repair_notice = _repair_local_database(database_path)
+        if database_path is not None and args.repair:
+            repair_notice = _repair_local_database(database_path, force_check=True)
             if repair_notice:
                 print(repair_notice)
 
@@ -1497,16 +1557,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             database_url,
         )
         override = {**override, **runtime.environment, "LICITA_CONTROL_ROLE": "api"}
+        if database_path is not None and database_path.is_file():
+            override["LICITA_CONTROL_INTEGRITY"] = "force" if args.verify_db else "auto"
+            override["LICITA_CONTROL_OPEN_PANEL"] = "0" if args.no_browser else "1"
 
         if args.no_scheduler or not bool(settings.get("scheduler_enabled", True)):
             _stop_orphan_scheduler()
             print("Scheduler desativado nesta execucao.")
         else:
             _stop_orphan_scheduler()
-            scheduler.start(venv_python, env=override)
-            print(
-                f"Scheduler iniciado em segundo plano (log: {SCHEDULER_LOG.relative_to(REPO_ROOT)})."
-            )
+            if _is_synced_location(REPO_ROOT):
+                scheduler.log_path = local_scheduler_log(database_url)
+            scheduler.pending = (venv_python, override)
         _install_signal_handlers(scheduler.stop)
         atexit.register(scheduler.stop)
 

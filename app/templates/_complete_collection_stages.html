@@ -15,7 +15,12 @@
     {% for title, detail, url, action in step.reasons %}
       <small><strong>{{ title }}</strong>{% if detail %} · {{ detail }}{% endif %}{% if url %} · <a href="{{ url }}">{{ action }}</a>{% endif %}</small>
     {% endfor %}
-    {% if step.resume|default([])|length == 1 %}
+    {% if step.contract_progress %}<small>{{ step.contract_progress }}</small>{% endif %}
+    {% if step.continue_contracts %}
+      <form method="post" action="/crawls/{{ run.id }}/continue" data-submit-once>
+        <button class="button secondary compact" type="submit">Continuar contratos pendentes</button>
+      </form>
+    {% elif step.resume|default([])|length == 1 %}
       <form method="post" action="/crawls/{{ step.resume[0] }}/continue" data-submit-once>
         <button class="button secondary compact" type="submit">Continuar lote</button>
       </form>

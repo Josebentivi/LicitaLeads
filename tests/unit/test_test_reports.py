@@ -12,6 +12,19 @@ from app.services.test_reports import code_identity, freshness, save_report
 from app.services.test_suite import event_results
 
 
+async def test_freshness_skips_scan_only_when_no_report_exists(tmp_path, monkeypatch):
+    scans = []
+    monkeypatch.setattr(
+        "app.services.application_tests.code_identity", lambda root: scans.append(root) or {}
+    )
+    service = ApplicationTestService(Settings(_env_file=None), report_path=tmp_path / "report.json")
+    await service.refresh_identity()
+    assert not scans
+    (tmp_path / "report-full.json").write_text("{}")
+    await service.refresh_identity()
+    assert len(scans) == 1
+
+
 def test_identity_tracks_code_tests_fixtures_and_config_excluding_runtime_and_secrets(tmp_path):
     for folder in ("app", "tests/fixtures", "scripts", "migrations", "data"):
         (tmp_path / folder).mkdir(parents=True)

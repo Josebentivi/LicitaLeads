@@ -17,7 +17,14 @@ from app.models.entities import MunicipalBudgetEntry
 from app.repositories.base import BaseRepository, Page
 from app.services.municipal_budget import budget_function_label, public_budget_values
 
-_PAYMENT_PHASES = ("pagamento", "pago", "pago_agregado", "3")
+_PAYMENT_PHASES = (
+    "pagamento",
+    "pagamento efetuado",
+    "pagamento realizado",
+    "pago",
+    "pago_agregado",
+    "3",
+)
 CONTRACT_TERMS_AVAILABILITY_FIELD = "terms_availability"
 
 
@@ -35,12 +42,16 @@ def contract_value(contract: Contract) -> Decimal | None:
 
 
 def _actual_payment_phase():
-    """Return a SQL condition for payments, excluding commitments/liquidations."""
+    """Count documented payments only, leaving reversals in the audit trail."""
 
     phase = func.lower(func.trim(func.coalesce(Payment.phase, "")))
-    return or_(
+    status = func.lower(func.trim(func.coalesce(Payment.status, "")))
+    return and_(
         phase.in_(_PAYMENT_PHASES),
-        phase.like("pagamento%"),
+        status.not_like("%anula%"),
+        status.not_like("%cancel%"),
+        status.not_like("%estorn%"),
+        status.not_like("%revert%"),
     )
 
 
@@ -171,11 +182,24 @@ class ContractRepository(BaseRepository[Contract]):
 
     async def _payment_totals(self, contract_id: UUID) -> tuple[int, int, Decimal | None]:
         row = await self.session.execute(
-            select(
-                func.count(Payment.id), func.count(Payment.amount), func.sum(Payment.amount)
-            ).where(
+            select(func.count(Payment.id), func.count(Payment.amount), func.sum(Payment.amount))
+            .join(Contract, Contract.id == Payment.contract_id)
+            .where(
                 Payment.contract_id == contract_id,
                 Payment.is_current.is_(True),
+                Payment.requires_manual_review.is_not(True),
+                # Existing contradictory links are excluded without changing historical rows.
+                *(
+                    or_(paid.is_(None), published.is_(None), paid == published)
+                    for paid, published in (
+                        (Payment.supplier_cnpj, Contract.supplier_cnpj),
+                        (Payment.agency_cnpj, Contract.agency_cnpj),
+                        (Payment.contract_control_number, Contract.pncp_control_number),
+                        (Payment.contract_number, Contract.contract_number),
+                        (Payment.process_number, Contract.process_number),
+                        (Payment.procurement_control_number, Contract.procurement_control_number),
+                    )
+                ),
                 _actual_payment_phase(),
                 Payment.federal_beneficiary_role.is_distinct_from("final"),
                 Payment.federal_intermediary.is_not(True),

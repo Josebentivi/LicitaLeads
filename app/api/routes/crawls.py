@@ -333,7 +333,7 @@ async def continue_crawl_endpoint(
         "id": str(run.id),
         "status": run.status.value,
         "connector": run.connector,
-        "batch_id": str(run.batch_id),
+        "batch_id": str(run.batch_id) if run.batch_id else None,
     }
 
 

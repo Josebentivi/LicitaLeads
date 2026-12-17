@@ -93,6 +93,49 @@ def _quote_key(value: str) -> str:
     return re.sub(r"\s+", " ", value).strip().casefold()
 
 
+def quote_pattern(quote: LLMEvidenceQuote) -> re.Pattern[str]:
+    words = quote.text.split()
+    if not words:
+        raise LLMEvidenceError("LLM evidence quote is blank")
+    return re.compile(r"\s+".join(re.escape(word) for word in words), re.I)
+
+
+def _cited_instant(analysis: LLMEventAnalysis, instant: datetime) -> bool:
+    """Require one date/time pair in the same literal act as the event."""
+    from app.services.event_detection.detector import event_act_excerpt
+
+    acts = {
+        act
+        for quote in analysis.evidence_quotes
+        if (act := event_act_excerpt(analysis.event_type.value, quote.text))
+    }
+    if len(acts) != 1 or instant.microsecond:
+        return False
+    act = next(iter(acts))
+    dates = re.findall(r"\b(?:\d{2}/\d{2}/\d{4}|\d{4}-\d{2}-\d{2})(?!\d)", act)
+    if len(dates) != 1 or dates[0] not in (
+        instant.strftime("%d/%m/%Y"),
+        instant.date().isoformat(),
+    ):
+        return False
+    hours = re.findall(r"(?<!\d)\d{2}:\d{2}(?::\d{2})?(?!\d)", act)
+    if len(hours) != 1:
+        return False
+    hour = hours[0]
+    if hour != instant.strftime("%H:%M:%S") and (
+        instant.second or hour != instant.strftime("%H:%M")
+    ):
+        return False
+    return bool(
+        re.search(
+            rf"{re.escape(dates[0])}(?:T|\s*,?\s*(?:[aà]s\s+)?){re.escape(hour)}"
+            rf"|{re.escape(hour)}\s+(?:de|em|do dia)\s+{re.escape(dates[0])}",
+            act,
+            re.I,
+        )
+    )
+
+
 def attribution_status(analysis: LLMEventAnalysis) -> str:
     """Party identity must occur in the passage asserting this act."""
     from app.services.event_detection.detector import _EVENT_PATTERNS
@@ -179,6 +222,8 @@ class EvidenceBoundLLMEventAnalyzer:
             quotes: list[str] = []
             for quote in analysis.evidence_quotes:
                 needle = _quote_key(quote.text)
+                if not needle:
+                    raise LLMEvidenceError("LLM evidence quote is blank")
                 if quote.page is not None and pages is not None and quote.page not in pages:
                     raise LLMEvidenceError("LLM evidence page is absent from source")
                 haystack = (
@@ -206,16 +251,9 @@ class EvidenceBoundLLMEventAnalyzer:
                     update["reason_summary"] = None
             if analysis.item_number and analysis.item_number not in quote_text:
                 update["item_number"] = None
-            if analysis.event_date is not None:
-                candidates = {
-                    analysis.event_date.strftime("%d/%m/%Y"),
-                    analysis.event_date.strftime("%Y-%m-%d"),
-                }
-                if not any(value in quote_text for value in candidates):
-                    update["event_date"] = None
-                elif not re.search(
-                    r"\b" + analysis.event_date.strftime("%H:%M") + r"\b", quote_text
-                ):
-                    update["event_date"] = None
+            if analysis.event_date is not None and not _cited_instant(
+                analysis, analysis.event_date
+            ):
+                update["event_date"] = None
             checked.append(analysis.model_copy(update=update) if update else analysis)
         return checked

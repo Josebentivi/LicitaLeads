@@ -14,6 +14,7 @@ from app.config import Settings
 from app.models import (
     Company,
     Document,
+    DocumentChunk,
     Evidence,
     ExtractionStatus,
     FieldObservation,
@@ -175,3 +176,36 @@ async def test_free_mail_domain_is_ignored(
         observations = await session.scalar(select(func.count()).select_from(FieldObservation))
     assert company is not None and company.domain is None
     assert observations == 0
+
+
+async def test_domain_evidence_keeps_original_case_and_absolute_offset(database, tmp_path):
+    await _graph(database)
+    prefix = "Cabeçalho da primeira página.\n\n"
+    page = _text(EMAIL.upper())
+    async with database.sessions() as session, session.begin():
+        document = (await session.scalars(select(Document))).one()
+        document.extraction_status = ExtractionStatus.EXTRACTED
+        document.extracted_text = prefix + page
+        session.add(
+            DocumentChunk(
+                document_id=document.id,
+                sequence=1,
+                text=page,
+                page_number=2,
+                start_offset=len(prefix),
+                end_offset=len(prefix + page),
+            )
+        )
+
+    service = _service(database, tmp_path, EMAIL)
+    await service.detect_existing()
+    async with database.sessions() as session:
+        observation = (
+            await session.scalars(
+                select(FieldObservation).where(FieldObservation.field_name == "domain")
+            )
+        ).one()
+        proof = await session.get_one(Evidence, observation.evidence_id)
+        assert observation.value["email"] == EMAIL
+        assert proof.text_excerpt == EMAIL.upper()
+        assert (prefix + page)[proof.start_offset : proof.end_offset] == proof.text_excerpt

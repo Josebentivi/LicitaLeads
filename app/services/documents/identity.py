@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.collection_history import FieldState
 from app.models.entities import Document, SourceRecord
 from app.models.enums import ExtractionStatus
 from app.models.participation import DocumentAlias, DocumentIdentity
@@ -83,10 +84,8 @@ async def is_canonical(db: AsyncSession, identifier) -> bool:
     )
 
 
-async def fork_content_version(db: AsyncSession, document: Document, digest: str) -> Document:
-    """Retain the old physical file/tree; a changed body gets a distinct version."""
-    if not document.file_hash or document.file_hash == digest:
-        return document
+async def _content_identity(db: AsyncSession, document: Document) -> DocumentIdentity | None:
+    """Local identities never link two URLs or masquerade as official PNCP keys."""
     identity = await db.scalar(
         select(DocumentIdentity).where(DocumentIdentity.canonical_document_id == document.id)
     )
@@ -97,19 +96,51 @@ async def fork_content_version(db: AsyncSession, document: Document, digest: str
             else None
         )
         key = official_document_key(document.original_url, record)
-        if key is None:
-            # Other sources retain their existing identity/recheck contract.
-            # Do not manufacture an official file identity from an arbitrary URL.
-            return document
+        if key is None and document.mime_type == "application/zip":
+            # Local ZIPs already version members by parent, path and hash.
+            return None
         identity = DocumentIdentity(
-            source="pncp",
-            official_key=key,
+            source="pncp" if key else "local",
+            official_key=key or str(document.id),
             procurement_id=document.procurement_id,
             canonical_document_id=document.id,
             observed_at=document.last_checked_at or document.created_at,
         )
         db.add(identity)
         await db.flush()
+    return identity
+
+
+async def mark_reactivation_pending(db: AsyncSession, document: Document) -> None:
+    """Withhold evidence until the reactivated body is verified, even after a retry."""
+    identity = await _content_identity(db, document)
+    if identity is None:
+        return
+    alias = await db.scalar(
+        select(DocumentAlias)
+        .where(DocumentAlias.identity_id == identity.id, DocumentAlias.document_id == document.id)
+        .limit(1)
+    )
+    if alias is None:
+        alias = DocumentAlias(
+            identity_id=identity.id,
+            document_id=document.id,
+            url=document.original_url,
+            source_record_id=document.source_record_id,
+            fingerprint=hashlib.sha256(f"version:{identity.id}:{document.id}".encode()).hexdigest(),
+        )
+        db.add(alias)
+    alias.proof, alias.equivalent = "reactivation_pending", False
+    await db.flush()
+
+
+async def fork_content_version(db: AsyncSession, document: Document, digest: str) -> Document:
+    """Retain the old physical file/tree; a changed body gets a distinct version."""
+    if not document.file_hash or document.file_hash == digest:
+        return document
+    identity = await _content_identity(db, document)
+    if identity is None:
+        return document
     version = Document(
         procurement_id=document.procurement_id,
         parent_document_id=document.parent_document_id,
@@ -125,6 +156,39 @@ async def fork_content_version(db: AsyncSession, document: Document, digest: str
     )
     db.add(version)
     await db.flush()
+    # A new file hash changes the physical version, not the freshness of
+    # catalog metadata. Carry only fields copied unchanged from its predecessor.
+    inherited = await db.scalars(
+        select(FieldState).where(
+            FieldState.entity_type == "document",
+            FieldState.entity_id == document.id,
+            FieldState.field_name.in_(
+                (
+                    "document_type",
+                    "title",
+                    "original_url",
+                    "published_at",
+                    "is_active",
+                    "deactivated_at",
+                )
+            ),
+        )
+    )
+    for state in inherited:
+        db.add(
+            FieldState(
+                entity_type="document",
+                entity_id=version.id,
+                field_name=state.field_name,
+                value=state.value,
+                source=state.source,
+                source_record_id=state.source_record_id,
+                source_updated_at=state.source_updated_at,
+                timestamp_origin=state.timestamp_origin,
+                observed_at=state.observed_at,
+                uncertain=state.uncertain,
+            )
+        )
     old_alias = await db.scalar(
         select(DocumentAlias)
         .where(DocumentAlias.identity_id == identity.id, DocumentAlias.document_id == document.id)
@@ -144,7 +208,7 @@ async def fork_content_version(db: AsyncSession, document: Document, digest: str
                 ).hexdigest(),
             )
         )
-    else:
+    elif old_alias.proof != "reactivation_pending":
         old_alias.proof = "retained_current"
         old_alias.equivalent = False
     db.add(
@@ -182,7 +246,7 @@ async def complete_content_version(db: AsyncSession, document: Document) -> None
         await db.scalars(
             select(DocumentAlias).where(
                 DocumentAlias.document_id == document.id,
-                DocumentAlias.proof == "verification_pending",
+                DocumentAlias.proof.in_(["verification_pending", "reactivation_pending"]),
             )
         )
     ).all()
@@ -203,7 +267,14 @@ async def complete_content_version(db: AsyncSession, document: Document) -> None
     previous_ids = set()
     for alias in aliases:
         previous = await db.get(Document, alias.document_id)
-        if previous and previous.file_hash and previous.file_hash != document.file_hash:
+        if (
+            previous
+            and previous.file_hash
+            and (
+                previous.file_hash != document.file_hash
+                or alias.proof in {"retained_current", "reactivation_pending"}
+            )
+        ):
             alias.proof, alias.equivalent = "previous_content", False
             previous_ids.add(previous.id)
     if previous_ids:
@@ -237,13 +308,20 @@ async def complete_content_version(db: AsyncSession, document: Document) -> None
             )
             value.is_current = False
     await db.flush()
+    if previous_ids or current_aliases:
+        # The new text may have no event at all to trigger a phase refresh.
+        from app.models import Procurement
+        from app.services.procurement_phase import refresh_procurement_phase
+
+        procurement = await db.get_one(Procurement, document.procurement_id)
+        await refresh_procurement_phase(db, procurement)
 
 
 async def document_resolution(db: AsyncSession, document: Document):
     record = (
         await db.get(SourceRecord, document.source_record_id) if document.source_record_id else None
     )
-    resolution = resolve_pncp_document(document.original_url, record)
+    resolution = resolve_pncp_document(document.original_url, record, strict=True)
     if resolution:
         return resolution
     # An alias must itself be present in its exact stored official listing.
@@ -259,7 +337,7 @@ async def document_resolution(db: AsyncSession, document: Document):
     ).all()
     for alias in rows:
         source = await db.get(SourceRecord, alias.source_record_id)
-        candidate = resolve_pncp_document(alias.url, source)
+        candidate = resolve_pncp_document(alias.url, source, strict=True)
         if candidate and _resource(document.original_url) == candidate.resource:
             return candidate
     return None

@@ -5,11 +5,43 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-_FILE = re.compile(
+_CATALOG = (
     r"/(?:api/pncp|pncp-api)/v1/orgaos/(?P<cnpj>[A-Z0-9]{14})"
-    r"/compras/(?P<year>\d{4})/(?P<procurement>\d+)/arquivos/(?P<document>\d+)",
-    re.IGNORECASE,
+    r"/compras/(?P<year>\d{4})/(?P<procurement>[0-9]+)/arquivos"
 )
+_LISTING = re.compile(_CATALOG + "/?", re.IGNORECASE)
+_FILE = re.compile(_CATALOG + r"/(?P<document>[0-9]+)/?", re.IGNORECASE)
+
+
+class PNCPDocumentConflict(ValueError):
+    """A recognized PNCP file belongs to a different purchase or document."""
+
+
+def _number(value: Any) -> str:
+    text = str(value).strip()
+    return (text.lstrip("0") or "0") if text.isdigit() else text
+
+
+def check_document_identity(
+    url: str, cnpj: str, year: int | str, purchase: int | str, sequence: Any = None
+) -> None:
+    """Check a published path even when a query string prevents canonical rewriting."""
+    try:
+        parsed = urlsplit(url)
+        if parsed.hostname != "pncp.gov.br":
+            return
+    except ValueError:
+        return
+    match = _FILE.fullmatch(parsed.path)
+    if match is None:
+        return
+    if (
+        match["cnpj"].upper() != cnpj.upper()
+        or _number(match["year"]) != _number(year)
+        or _number(match["procurement"]) != _number(purchase)
+        or (sequence not in (None, "") and _number(match["document"]) != _number(sequence))
+    ):
+        raise PNCPDocumentConflict("Arquivo do PNCP diverge da compra ou do sequencial publicado")
 
 
 def _resource(url: str) -> tuple[str, str, str, str] | None:
@@ -33,9 +65,9 @@ def _resource(url: str) -> tuple[str, str, str, str] | None:
         return None
     return (
         match["cnpj"].upper(),
-        str(int(match["year"])),
-        str(int(match["procurement"])),
-        str(int(match["document"])),
+        _number(match["year"]),
+        _number(match["procurement"]),
+        _number(match["document"]),
     )
 
 
@@ -56,17 +88,17 @@ class PNCPDocumentResolution:
         return self.canonical_url
 
 
-def resolve_pncp_document(url: str, record: Any) -> PNCPDocumentResolution | None:
-    identity = _resource(url)
-    if identity is None or record is None or record.source != "pncp":
+def resolve_pncp_document(
+    url: str, record: Any, *, strict: bool = False
+) -> PNCPDocumentResolution | None:
+    if record is None or record.source != "pncp":
         return None
     try:
         endpoint = urlsplit(record.endpoint)
         endpoint_port = endpoint.port
     except ValueError:
         return None
-    cnpj, year, purchase, document = identity
-    listing = f"/v1/orgaos/{cnpj}/compras/{year}/{purchase}/arquivos"
+    catalog = _LISTING.fullmatch(endpoint.path)
     if (
         endpoint.scheme != "https"
         or endpoint.hostname != "pncp.gov.br"
@@ -74,8 +106,7 @@ def resolve_pncp_document(url: str, record: Any) -> PNCPDocumentResolution | Non
         or endpoint.password is not None
         or endpoint.fragment
         or endpoint_port not in {None, 443}
-        or endpoint.path.upper()
-        not in {("/api/pncp" + listing).upper(), ("/pncp-api" + listing).upper()}
+        or catalog is None
     ):
         return None
     payload = record.raw_payload
@@ -85,19 +116,30 @@ def resolve_pncp_document(url: str, record: Any) -> PNCPDocumentResolution | Non
         else next(
             (
                 payload[key]
-                for key in ("data", "documentos", "itens")
+                for key in ("data", "documentos", "arquivos")
                 if isinstance(payload, dict) and isinstance(payload.get(key), list)
             ),
             [],
         )
     )
-    matched = any(
-        isinstance(row, dict)
-        and str(row.get("url") or row.get("uri")) == url
-        and str(row.get("sequencialDocumento")) == document
+    sequences = [
+        row.get("sequencialDocumento")
         for row in rows
-    )
-    if not matched:
+        if isinstance(row, dict) and str(row.get("url") or row.get("uri")) == url
+    ]
+    try:
+        for sequence in sequences or [None]:
+            check_document_identity(
+                url, catalog["cnpj"], catalog["year"], catalog["procurement"], sequence
+            )
+    except PNCPDocumentConflict:
+        if strict:
+            raise
         return None
+    identity = _resource(url)
+    if identity is None or not any(_number(value) == identity[3] for value in sequences):
+        return None
+    cnpj, year, purchase, document = identity
+    listing = f"/v1/orgaos/{cnpj}/compras/{year}/{purchase}/arquivos"
     canonical = f"https://pncp.gov.br/api/pncp{listing}/{document}"
     return PNCPDocumentResolution(url, canonical, identity)

@@ -18,7 +18,12 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from app.connectors._common import failed_result, join_url, normalized_identifier, source_record
+from app.connectors._common import (
+    error_availability,
+    join_url,
+    normalized_identifier,
+    source_record,
+)
 from app.connectors.base import (
     ConnectorResult,
     DataAvailability,
@@ -70,6 +75,17 @@ _FINAL_ROW_FIELDS = (
     "orgaoVinculado",
     "codigoUnidadeGestora",
 )
+
+
+def _page_failure(operation: str, page: int, exc: Exception) -> str:
+    """Never include a response body, headers or URL from an authenticated request."""
+    if isinstance(exc, ConnectorHTTPError):
+        cause = f"HTTP {exc.status_code}"
+        if exc.status_code in {400, 422}:
+            cause += " (official source rejected the request)"
+    else:
+        cause = type(exc).__name__
+    return f"Falha em {operation}, página {page} ({cause})"
 
 
 def _final_page_projection(payload: Any) -> dict[str, Any]:
@@ -230,6 +246,7 @@ class TransparenciaPaymentsConnector:
         partial = False
         truncated = False
         diagnostic: str | None = None
+        http_error_status = None
         headers = {"chave-api-dados": self.api_key}
         try:
             while True:
@@ -296,13 +313,18 @@ class TransparenciaPaymentsConnector:
                     break
                 page += 1
         except _HTTP_EXCEPTIONS as exc:
+            http_error_status = exc.status_code if isinstance(exc, ConnectorHTTPError) else None
+            diagnostic = _page_failure("pagamentos federais", page, exc)
             if not payments:
-                result: ConnectorResult[list[RawPayment]] = failed_result([], exc)
-                result.source_urls = [record.endpoint for record in records]
-                result.raw_records = records
-                return result
+                return ConnectorResult(
+                    data=[],
+                    availability=error_availability(exc),
+                    diagnostic=diagnostic,
+                    http_error_status=http_error_status,
+                    source_urls=[record.endpoint for record in records],
+                    raw_records=records,
+                )
             partial = True
-            diagnostic = f"partial result: payment pagination failed ({type(exc).__name__})"
         for document, issued in issued_documents.items():
             finals = await self._final_beneficiaries(document, cnpj, issued, headers)
             records.extend(finals.raw_records)
@@ -310,6 +332,7 @@ class TransparenciaPaymentsConnector:
                 payments.extend(finals.data)
             else:
                 partial = True
+                http_error_status = http_error_status or finals.http_error_status
                 truncated = truncated or bool(finals.pagination and finals.pagination.truncated)
                 diagnostic = " · ".join(filter(None, (diagnostic, finals.diagnostic)))
         return ConnectorResult(
@@ -329,6 +352,7 @@ class TransparenciaPaymentsConnector:
                 else "no payment documents matched the official response"
             ),
             partial=partial,
+            http_error_status=http_error_status,
             pagination=PaginationInfo(
                 fetched_pages=len(records),
                 truncated=truncated,
@@ -344,6 +368,7 @@ class TransparenciaPaymentsConnector:
         fingerprints: set[str] = set()
         page = 1
         incomplete: str | None = None
+        http_error_status = None
         truncated = False
         try:
             while True:
@@ -383,7 +408,8 @@ class TransparenciaPaymentsConnector:
                     break
                 page += 1
         except _HTTP_EXCEPTIONS as exc:
-            incomplete = f"coleta de favorecidos finais falhou ({type(exc).__name__})"
+            http_error_status = exc.status_code if isinstance(exc, ConnectorHTTPError) else None
+            incomplete = _page_failure("favorecidos finais", page, exc)
 
         payments: list[RawPayment] = []
         source_pages = len(records)
@@ -402,6 +428,7 @@ class TransparenciaPaymentsConnector:
                 else DataAvailability.EMPTY
             ),
             partial=incomplete is not None,
+            http_error_status=http_error_status,
             diagnostic=f"{document}: {incomplete}" if incomplete else None,
             source_urls=list(dict.fromkeys(record.endpoint for record in records)),
             raw_records=records,

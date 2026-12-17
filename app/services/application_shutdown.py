@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -32,6 +33,8 @@ class ApplicationShutdown:
         self.factory = factory or async_session_factory
         self.channel = RuntimeChannel.from_environment()
         self.lock = asyncio.Lock()
+        self.read_only: bool = False
+        self.verification_stop = threading.Event()
         self.task: asyncio.Task[None] | None = None
 
     async def request(self) -> dict[str, Any]:
@@ -43,11 +46,24 @@ class ApplicationShutdown:
                     "instance": self.channel.instance,
                     "requested_at": time.time(),
                     "database": database_key(self.settings.database_url),
-                    "cleanup_complete": False,
-                    "leases": self._owned_leases(),
+                    "cleanup_complete": self.read_only,
+                    "leases": [] if self.read_only else self._owned_leases(),
                 }
-                await asyncio.to_thread(atomic_json, self.channel.receipt_path, receipt)
+                path = self.channel.receipt_path
+                if self.read_only:
+                    receipt["read_only"] = True
+                # A verification-only run cannot settle an earlier cleanup. Preserve
+                # that receipt even if it is temporarily unreadable.
+                if (
+                    not self.read_only
+                    or not path.exists()
+                    or read_json(path).get("cleanup_complete") is True
+                ):
+                    await asyncio.to_thread(atomic_json, path, receipt)
                 await asyncio.to_thread(self.channel.write, "request", receipt)
+            if self.read_only:
+                # A failed request must leave the check running and retryable.
+                self.verification_stop.set()
         return self.channel.public_status()
 
     def _owned_leases(self) -> list[dict[str, Any]]:
@@ -198,6 +214,10 @@ class ApplicationShutdown:
         while not self.channel.requested:  # noqa: ASYNC110 - cross-process file notification
             await asyncio.sleep(0.2)
         try:
+            if self.read_only or self.channel.read("request").get("read_only") is True:
+                self.verification_stop.set()
+                await self._drained(app, "Encerrando a consulta e a verificação de integridade…")
+                return
             await asyncio.to_thread(
                 self.channel.write,
                 "api",
@@ -224,19 +244,7 @@ class ApplicationShutdown:
                 await asyncio.sleep(0.2)
             await self.cancel_persisted()
             await self.finalize()
-            await asyncio.to_thread(
-                self.channel.write,
-                "api",
-                {
-                    "phase": "drained",
-                    "detail": "Trabalhos cancelados; finalizando os serviços…",
-                },
-            )
-            while self.channel.read("launcher").get("phase") != "exit":  # noqa: ASYNC110
-                await asyncio.sleep(0.2)
-            callback = getattr(app.state, "request_server_exit", None)
-            if callback:
-                callback()
+            await self._drained(app, "Trabalhos cancelados; finalizando os serviços…")
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -252,7 +260,17 @@ class ApplicationShutdown:
                 },
             )
 
+    async def _drained(self, app, detail: str) -> None:
+        assert self.channel is not None
+        await asyncio.to_thread(self.channel.write, "api", {"phase": "drained", "detail": detail})
+        while self.channel.read("launcher").get("phase") != "exit":  # noqa: ASYNC110
+            await asyncio.sleep(0.2)
+        callback = getattr(app.state, "request_server_exit", None)
+        if callback:
+            callback()
+
     async def close(self) -> None:
+        self.verification_stop.set()
         if self.task and not self.task.done():
             self.task.cancel()
             with suppress(asyncio.CancelledError):

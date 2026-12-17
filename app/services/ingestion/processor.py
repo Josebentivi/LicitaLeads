@@ -8,7 +8,7 @@ import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -61,6 +61,7 @@ from app.services.contacts.domains import (
     extract_email_candidates,
 )
 from app.services.deadlines import BrazilBusinessCalendar, DeadlineEngine, DeadlineRequest
+from app.services.deadlines.location import municipality_ibge
 from app.services.deadlines.response import (
     OFFICIAL_RESPONSE_DEADLINE_TYPES,
     RESPONSE_ACT_OBSERVATION,
@@ -189,6 +190,7 @@ class ProcessingSummary:
     events_created: int = 0
     participants_created: int = 0
     leads_created: int = 0
+    queue_counts: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -549,14 +551,27 @@ class DocumentProcessingService:
             statement = statement.where(Document.id.in_(normalized))
         if failed_only:
             statement = statement.where(Document.extraction_status == ExtractionStatus.FAILED)
-        if limit is not None:
-            statement = statement.limit(limit)
+        selection = None
         async with self.session_factory() as session:
-            identifiers = list((await session.scalars(statement)).all())
+            if (
+                self.crawl_run_id
+                and document_ids is None
+                and not failed_only
+                and limit
+                and limit > 0
+            ):
+                from app.services.ingestion.document_queue import select_collection_documents
+
+                selection = await select_collection_documents(
+                    session, statement, self.crawl_run_id, limit
+                )
+                identifiers = selection.ids
+            else:
+                identifiers = list((await session.scalars(statement.limit(limit))).all())
 
         if on_selected is not None:
             await on_selected(identifiers)
-        summary = ProcessingSummary()
+        summary = ProcessingSummary(queue_counts=selection.counts if selection else {})
         if on_activity is not None:
             await on_activity(
                 ProgressEvent(
@@ -617,6 +632,9 @@ class DocumentProcessingService:
                     )
                     if processed:
                         summary.documents_processed += 1
+                        if selection:
+                            group = "collection" if document_id in selection.current else "backlog"
+                            summary.queue_counts[f"{group}_processed"] += 1
                     else:
                         summary.documents_skipped += 1
                 except (asyncio.CancelledError, PipelineCancelled):
@@ -646,6 +664,7 @@ class DocumentProcessingService:
             select(Document.id)
             .where(
                 Document.is_active.is_(True),
+                Document.id.not_in(noncanonical_document_ids()),
                 Document.extraction_status == ExtractionStatus.EXTRACTED,
                 or_(Document.mime_type.is_(None), Document.mime_type != "application/zip"),
             )
@@ -1141,7 +1160,11 @@ class DocumentProcessingService:
         else:
             downloaded = await self.downloader.download(original_url)
         content_hash = hashlib.sha256(downloaded.content).hexdigest()
-        if previous_hash and content_hash == previous_hash:
+        if (
+            previous_hash
+            and content_hash == previous_hash
+            and version.extraction_status == ExtractionStatus.EXTRACTED
+        ):
             async with write_session(self.session_factory) as session:
                 document = await session.scalar(
                     select(Document).where(Document.id == document_id).with_for_update()
@@ -1615,14 +1638,14 @@ class DocumentProcessingService:
             document,
             chunk,
             DocumentEvidence(
-                text=candidate.email,
+                text=chunk.text[candidate.start : candidate.end],
                 source_url=document.resolved_url or document.original_url,
                 page_number=chunk.page_number,
                 locator=chunk.locator,
                 document_type=document.document_type,
                 published_at=document.published_at,
-                start_offset=candidate.start,
-                end_offset=candidate.end,
+                start_offset=(chunk.start_offset or 0) + candidate.start,
+                end_offset=(chunk.start_offset or 0) + candidate.end,
             ),
         )
         fingerprint = stable_fingerprint("company_domain", company.id, domain, candidate.email)
@@ -1674,7 +1697,7 @@ class DocumentProcessingService:
 
         from app.models.llm_review import LLMEventCitation, LLMSuggestion
         from app.services.event_detection.authority import assertion_diagnostic
-        from app.services.llm.analyzer import attribution_status
+        from app.services.llm.analyzer import LLMEvidenceError, attribution_status, quote_pattern
         from app.services.llm.queue import digest, document_snapshot
 
         event_count = lead_count = 0
@@ -1721,7 +1744,7 @@ class DocumentProcessingService:
             citations = []
             located = []
             for quote in analysis.evidence_quotes:
-                pattern = re.compile(r"\s+".join(re.escape(v) for v in quote.text.split()), re.I)
+                pattern = quote_pattern(quote)
                 match = None
                 member = None
                 for candidate in context_chunks:
@@ -1730,7 +1753,7 @@ class DocumentProcessingService:
                         member, match = candidate, found
                         break
                 if member is None or match is None:
-                    raise ValueError("Citação fora do contexto documental verificado")
+                    raise LLMEvidenceError("Citação fora do contexto documental verificado")
                 local = DocumentEvidence(
                     text=match.group(),
                     source_url=document.resolved_url or document.original_url,
@@ -1761,7 +1784,7 @@ class DocumentProcessingService:
                     locator=member.locator,
                 )
                 if act:
-                    located.append((quote, member, act))
+                    located.append((local, member, act))
             if len({act for _, _, act in located}) != 1:
                 status = "review"
             if status == "review":
@@ -1800,36 +1823,15 @@ class DocumentProcessingService:
                     )
                     await session.flush()
                 continue
-            quote, chunk, act = located[0]
-            quote_start = chunk.start_offset
-            quote_end = chunk.end_offset
-            if chunk.text:
-                position = chunk.text.find(quote.text)
-                if position >= 0:
-                    quote_start = (chunk.start_offset or 0) + position
-                    quote_end = quote_start + len(quote.text)
-            page_number = (
-                quote.page
-                if quote.page is not None and quote.page == chunk.page_number
-                else chunk.page_number
-            )
+            source_evidence, source_chunk, act = located[0]
             category = EventDetector.classify_reason(act)
             items = scope_numbers(act, "item")
             detected = DetectedEvent(
                 event_type=analysis.event_type,
-                raw_description=quote.text,
+                raw_description=source_evidence.text,
                 normalized_reason=EventDetector.extract_reason(act, category),
                 reason_category=category,
-                evidence=DocumentEvidence(
-                    text=quote.text,
-                    source_url=document.resolved_url or document.original_url,
-                    page_number=page_number,
-                    locator=chunk.locator,
-                    document_type=document.document_type,
-                    published_at=document.published_at,
-                    start_offset=quote_start,
-                    end_offset=quote_end,
-                ),
+                evidence=source_evidence,
                 confidence=min(analysis.confidence, 0.90),
                 requires_manual_review=True,
                 company_name=analysis.company_name,
@@ -1841,7 +1843,7 @@ class DocumentProcessingService:
             if await self._event_already_exists(session, procurement, detected, document=document):
                 continue
             event, created = await self._persist_event(
-                session, procurement, document, chunk, detected, source="llm"
+                session, procurement, document, source_chunk, detected, source="llm"
             )
             event_count += int(created)
             for citation in citations:
@@ -2182,8 +2184,9 @@ class DocumentProcessingService:
         chunk: StoredDocumentChunk,
         detected: DocumentEvidence,
     ) -> Evidence:
-        fingerprint = stable_fingerprint(
-            "evidence",
+        from app.services.evidence_offsets import evidence_fingerprint
+
+        fingerprint = evidence_fingerprint(
             procurement.id,
             document.id,
             detected.page_number,
@@ -2717,6 +2720,15 @@ class DocumentProcessingService:
             or published_deadline is None
             or published_deadline["hour"] is None
         )
+        ibge_code = None
+        if (
+            trigger
+            and not document_deadline
+            and any(
+                holiday.scope == "municipal" for holiday in self.deadline_engine.calendar.holidays
+            )
+        ):
+            ibge_code = await municipality_ibge(session, procurement)
         result = self.deadline_engine.calculate(
             DeadlineRequest(
                 event_type=event.event_type.value,
@@ -2730,9 +2742,11 @@ class DocumentProcessingService:
                 else "Lei 14.133/2021; estimativa operacional sujeita a conferência",
                 trigger_source=event.source_url,
                 uf=procurement.uf,
+                municipality_ibge=ibge_code,
                 timezone=self.settings.timezone,
                 timezone_inferred=False,
-                local_holiday_calendar_complete=self.settings.holiday_calendar_path.exists(),
+                # The CSV supplies individual dates, without a declaration of full coverage.
+                local_holiday_calendar_complete=False,
             )
         )
         deadline_type = official.kind if official else "event_response"

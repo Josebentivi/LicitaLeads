@@ -46,10 +46,16 @@ async def recheck_compras(pipeline: Any, request: Any, settings: Any, sessions: 
             .limit(1)
         )
         if pending is not None:
-            if pending.status != "limited":
+            if (
+                pending.status != "limited"
+                or pending.filters.get("resume_automatically") is not True
+            ):
                 return
             resumed = replace(
-                pipeline_request_from_filters(pending.filters), continuation_batch_id=pending.id
+                pipeline_request_from_filters(pending.filters),
+                continuation_batch_id=pending.id,
+                planned_last_run_id=pending.last_run_id,
+                planned_batch_update=pending.updated_at,
             )
         else:
             resumed = None

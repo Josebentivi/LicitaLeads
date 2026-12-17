@@ -34,6 +34,13 @@ não há uma consulta inicial de detalhe duplicada para cada registro descoberto
 no feed com versão global. Versão ausente, anterior, divergente, evidência removida ou
 adaptador alterado exige nova consulta.
 
+Uma tentativa posterior incompleta ou com identidade conflitante impede a
+reutilização da comprovação anterior. O histórico continua disponível. Isso
+vale, por exemplo, para um 404 na listagem de anexos depois de uma primeira
+consulta vazia. Uma página vazia no meio de uma lista anunciada como maior,
+linhas com identidade repetida e totais incompatíveis exigem nova verificação.
+Uma resposta 204 inicial continua válida para uma operação que admite lista vazia.
+
 Quando a resposta HTTP já foi guardada para permitir a continuação do lote,
 a validação atualiza a classificação daquele `SourceRecord`. A referência,
 o corpo, o hash e o horário da resposta são preservados. Assim, a validação
@@ -74,6 +81,13 @@ arquivo. O resolvedor não remove portas de outros hosts nem interpreta caminhos
 ambíguos. O download e cada redirecionamento continuam sujeitos a HTTPS,
 DNS/IP público, host permitido, tamanho, assinatura e proteção de arquivos
 compactados.
+
+Para arquivos identificados no catálogo do PNCP, o endereço efetivo dispensa
+a barra final. Um conflito de órgão, ano, compra ou sequencial impede associar
+o arquivo à compra. A troca de conteúdo conserva os trechos e as evidências
+anteriores, inclusive em documentos identificados localmente. A substituição
+só passa a sustentar fatos depois de extraída. A ausência do campo de atividade
+não reativa um arquivo retirado.
 
 `Document.original_url` e o payload recebido permanecem intactos.
 `Document.resolved_url` só é gravado após download bem-sucedido e confirmação
@@ -132,6 +146,25 @@ Também existem `POST /api/crawls/{id}/continue` (202, 404 ou 409) e
 `python -m app.cli continue-crawl ID`. Uma segunda continuação concorrente é
 recusada. O ponto de confirmação avança na transação que grava o registro.
 
+Em licitações e contratos com limite por fonte, a leitura da fila traz no máximo
+o limite mais uma linha para verificar se há trabalho seguinte. As respostas
+de origem são lidas em grupos de até 500 identificadores. A repetição local
+preserva a referência de origem e o orçamento de páginas novas. Uma consulta
+nova bem-sucedida pode encerrar uma falha anterior mesmo sem metadados de página.
+
+Na coleta geral, a etapa de contratos fixa os órgãos e a janela antes da
+primeira consulta. A criação da execução de cada órgão e seu vínculo com o
+plano são gravados juntos. Em caso de interrupção, **Continuar contratos pendentes**
+abre uma execução só para essa etapa. A ação também está disponível pelo
+endpoint e pelo comando acima, com o ID da coleta geral. O sistema consulta
+o último estado de cada lote e pula órgãos concluídos, inclusive os que
+retornaram zero contratos. Uma nova coleta geral faz sua própria revisão.
+A tela mostra a contagem por situação e soma, por fonte, os tempos das
+últimas execuções dos órgãos. Consultas simultâneas podem sobrepor esses tempos.
+Para coletas antigas sem plano salvo, a tela procura as execuções vinculadas
+pelo ID da coleta geral. É possível continuar os lotes identificados
+individualmente. Não se deduz a lista de órgãos que faltava consultar.
+
 Na coleta geral, a etapa de atas continua o mesmo lote enquanto houver trabalho
 após o limite de uma execução e a fila avançar. Cada continuação usa o período e
 as unidades já definidos, processa os registros salvos e grava pelas identidades
@@ -139,9 +172,11 @@ oficiais. Quando a fonte altera o total de uma paginação, a etapa pode retomar
 partição invalidada. Falhas persistentes e cancelamentos deixam o lote disponível
 para continuação explícita.
 
-Os fluxos agendados retomam lotes limitados no próximo ciclo normal, respeitando
-a pausa geral. Importações manuais são continuadas pelo botão ou CLI, sem
-reenviar o arquivo.
+O agendador retoma apenas lotes limitados de origem automática. Depois de
+reservar a fonte, confere a origem, a versão, o estado e a última execução do
+lote. Um plano desatualizado não avança a cobertura. A admissão da continuação
+também verifica se o processamento documental está disponível quando necessário.
+Importações manuais são continuadas pelo botão ou CLI, sem reenviar o arquivo.
 
 Nas fontes paginadas, o conector reconstrói os resultados usando respostas
 salvas localmente. A página de fronteira é consultada novamente antes de buscar
@@ -245,3 +280,34 @@ quando também existem sobras por limite.
 Jobs automáticos disputam os mesmos leases por fonte/UF. Uma fonte ocupada adia o job sem
 criar uma coleta falha nem avançar a rotação de rechecagem; fontes diferentes continuam
 independentes. Histórico e fatos anteriores não são reparados automaticamente.
+
+## Documentos da coleta e fila geral
+
+O processamento limitado prioriza documentos elegíveis das compras do lote.
+Em cada grupo, os mais antigos vêm primeiro. Quando há lugar para pelo menos
+dois documentos, um quinto das vagas, com mínimo de uma, fica reservado para
+as demais pendências. Um grupo pode usar as vagas livres do outro. Com uma
+única vaga, a prioridade é da coleta. A repetição seletiva de documentos continua
+restrita aos IDs solicitados.
+
+Em **Coletas**, os totais por grupo distinguem os documentos selecionados,
+os processados e os que ficaram de fora pelo limite. Os números retratam a
+fila elegível no início da etapa. As falhas de processamento e a necessidade
+de OCR têm diagnóstico próprio. Terminar um lote não garante que todos os
+anexos de uma compra tenham sido examinados. A tela avisa quando o agendamento
+das coletas está pausado ou desativado.
+
+## Retificações e conciliação
+
+Uma retificação oficial inequívoca de resultado pode retirar a adjudicação
+anterior e encaminhar conclusões dependentes para revisão. Omissão ou paginação
+incompleta não bastam. O relógio de cada item, resultado e documento impede
+que uma resposta atrasada substitua a versão mais recente.
+
+Quando muda a identidade relevante de um contrato, pagamentos incompatíveis
+saem da soma e ficam disponíveis para revisão com a origem preservada.
+Na importação limitada de parcelas municipais, a versão confirmada do empenho
+permanece vigente até a troca do grupo inteiro em uma transação. Linhas
+sem CNPJ nem nome de fornecedor são recusadas com diagnóstico. Na coleta
+federal, consumir a fila salva não conclui o lote enquanto uma página com
+falha continuar pendente.

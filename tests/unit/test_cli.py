@@ -409,6 +409,27 @@ def test_manual_payment_cli_closes_resources_on_success_or_error(tmp_path, monke
         assert "linha 2" in result.output and "fornecedor ausente" in result.output
 
 
+def test_manual_payment_cli_reports_invalid_json_without_success(tmp_path, monkeypatch):
+    from app.cli import main as cli
+
+    source = tmp_path / "pagamentos.json"
+    source.write_bytes(b'{"erro":"indisponivel"}')
+
+    async def reject(*args, **kwargs):
+        raise cli.PaymentImportErrorList("JSON sem lista de pagamentos")
+
+    async def close():
+        pass
+
+    monkeypatch.setattr(
+        cli, "PaymentImportService", lambda: SimpleNamespace(import_bytes=reject, aclose=close)
+    )
+    result = CliRunner().invoke(app, ["import-payments-csv", str(source)])
+    assert result.exit_code == 1
+    assert "JSON sem lista de pagamentos" in result.stderr
+    assert "criados=" not in result.stdout
+
+
 def test_optional_municipal_sources_and_backfill_are_explicit(monkeypatch):
     from app.cli import main as cli
 

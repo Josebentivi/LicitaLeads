@@ -9,7 +9,11 @@
   <script src="{{ url_for('static', path='htmx.min.js') }}" defer></script>
   <script src="{{ url_for('static', path='app.js') }}" defer></script>
 </head>
-<body>
+{% set integrity_phase = request.app.state.integrity_phase|default('ready') %}
+{% if integrity_phase not in ('checking', 'failed', 'changed', 'error', 'ready') %}
+  {% set integrity_phase = 'error' %}
+{% endif %}
+<body{% if integrity_phase != 'ready' %} data-integrity-phase="{{ integrity_phase }}"{% endif %}>
   <a class="skip-link" href="#conteudo">Pular para o conteúdo</a>
   <div class="app-shell">
     {% include "_sidebar.html" %}
@@ -31,7 +35,7 @@
         <div class="topbar-actions">
           <a class="topbar-opportunities" href="/leads"{% if request.url.path == '/leads' %} aria-current="page"{% endif %}>Oportunidades</a>
           <form id="complete-collection-form" method="post" action="/crawls/collect" data-submit-once>
-            <button type="submit" class="button{% if not first_use and request.url.path not in ['/crawls', '/crawls/collect'] %} secondary{% endif %}" data-busy-label="Iniciando…">
+            <button type="submit" class="button{% if not first_use and request.url.path not in ['/crawls', '/crawls/collect'] %} secondary{% endif %}" data-busy-label="Iniciando…"{% if integrity_phase != 'ready' %} disabled data-integrity-blocked aria-describedby="integrity-banner"{% endif %}>
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
               Coletar dados
             </button>
@@ -39,6 +43,21 @@
         </div>
       </header>
       <main class="container" id="conteudo">
+        {% if integrity_phase != 'ready' %}
+          {% set checking = integrity_phase == 'checking' %}
+          {% set messages = {
+            'checking': 'O LicitaLead está verificando a integridade do banco. Você pode consultar os dados enquanto as coletas e alterações estão bloqueadas.',
+            'failed': 'A verificação de integridade encontrou problemas no banco.',
+            'changed': 'O banco mudou durante a verificação de integridade.',
+            'error': 'Não foi possível confirmar a integridade do banco.'
+          } %}
+          <div class="integrity-banner" id="integrity-banner" role="{{ 'status' if checking else 'alert' }}" aria-atomic="true">
+            <strong>Modo somente leitura</strong>
+            <span data-integrity-message{% if checking %} data-failed="{{ messages.failed }}" data-changed="{{ messages.changed }}" data-error="{{ messages.error }}"{% endif %}>{{ messages[integrity_phase] }}</span>
+            <span data-integrity-advice{% if checking %} hidden{% endif %}>Encerre a aplicação, preserve o banco e os backups e peça orientação técnica antes de tentar um reparo.</span>
+            {% if checking %}<noscript>Atualize a página para conferir o resultado.</noscript>{% endif %}
+          </div>
+        {% endif %}
         {% block content %}{% endblock %}
       </main>
       <footer>

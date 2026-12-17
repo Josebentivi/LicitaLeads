@@ -94,7 +94,10 @@ async def retained_pages(
         )
     if await db.scalar(
         select(DocumentAlias.id)
-        .where(DocumentAlias.document_id.in_(visited), DocumentAlias.proof == "previous_content")
+        .where(
+            DocumentAlias.document_id.in_(visited),
+            DocumentAlias.proof.in_(["previous_content", "reactivation_pending"]),
+        )
         .limit(1)
     ):
         return [], "versão documental histórica"

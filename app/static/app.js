@@ -1,4 +1,76 @@
 (function () {
+  const banner = document.getElementById("integrity-banner");
+  if (!banner) return;
+  const body = document.body;
+  const writes = 'form[method="post" i]:not([action="/application/shutdown"])';
+
+  function blockActions() {
+    document.querySelectorAll(writes).forEach(function (form) {
+      // form.elements also includes controls associated by the form attribute.
+      for (const control of form.elements) {
+        if (control.disabled || !["submit", "image"].includes(control.type)) continue;
+        control.dataset.integrityBlocked = "true";
+        control.disabled = true;
+      }
+    });
+  }
+
+  function preventWrite(event) {
+    if (!event.target.matches(writes)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+
+  function releaseActions() {
+    document.removeEventListener("submit", preventWrite, true);
+    document.removeEventListener("htmx:afterSwap", blockActions);
+    document.querySelectorAll("[data-integrity-blocked]").forEach(function (control) {
+      delete control.dataset.integrityBlocked;
+      control.disabled = false;
+      if (control.getAttribute("aria-describedby") === banner.id) {
+        control.removeAttribute("aria-describedby");
+      }
+    });
+    delete body.dataset.integrityPhase;
+    banner.remove();
+  }
+
+  // Block implicit submits as well as clicks, including forms supplied by HTMX.
+  document.addEventListener("submit", preventWrite, true);
+  document.addEventListener("htmx:afterSwap", blockActions);
+  blockActions();
+  if (body.dataset.integrityPhase !== "checking") return;
+
+  let retries = 0;
+  async function pollIntegrity() {
+    let phase;
+    try {
+      const reply = await fetch("/api/application/integrity", {
+        cache: "no-store", mode: "same-origin", redirect: "error", signal: AbortSignal.timeout(8000)
+      });
+      if (!reply.ok) throw new Error();
+      phase = (await reply.json()).phase;
+      retries = 0;
+    } catch (_) {
+      phase = ++retries < 3 ? "checking" : "error";
+    }
+    if (phase === "ready") {
+      releaseActions();
+    } else if (phase === "checking") {
+      window.setTimeout(pollIntegrity, 2000);
+    } else {
+      const failure = ["failed", "changed"].includes(phase) ? phase : "error";
+      body.dataset.integrityPhase = failure;
+      banner.setAttribute("role", "alert");
+      const message = banner.querySelector("[data-integrity-message]");
+      message.textContent = message.dataset[failure];
+      banner.querySelector("[data-integrity-advice]").hidden = false;
+    }
+  }
+  window.setTimeout(pollIntegrity, 1500);
+})();
+
+(function () {
   const shutdown = document.querySelector("[data-application-shutdown]");
   if (shutdown && !["running", "unmanaged"].includes(shutdown.dataset.phase)) {
     const title = shutdown.querySelector("[data-shutdown-title]");

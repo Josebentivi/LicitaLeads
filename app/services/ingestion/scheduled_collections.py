@@ -17,7 +17,7 @@ from app.services.collection_periods import (
     normalize_discovery_kind,
     use_calendar_slices,
 )
-from app.services.ingestion.collection_batches import digest, latest_limited_batch
+from app.services.ingestion.collection_batches import digest, limited_snapshot
 from app.services.ingestion.continuation import pipeline_request_from_filters
 
 logger = logging.getLogger(__name__)
@@ -70,7 +70,11 @@ async def prepare_scheduled(
             pending = dict(state.pending_request)
             if state.pending_batch_id:
                 batch = await session.get(CollectionBatch, state.pending_batch_id)
-                if batch is None or batch.status != "limited":
+                if (
+                    batch is None
+                    or batch.status != "limited"
+                    or batch.filters.get("resume_automatically") is not True
+                ):
                     logger.info(
                         "scheduled stream awaits explicit continuation",
                         extra={
@@ -79,6 +83,8 @@ async def prepare_scheduled(
                     )
                     return None
                 pending["continuation_batch_id"] = str(batch.id)
+                pending["planned_last_run_id"] = batch.last_run_id
+                pending["planned_batch_update"] = batch.updated_at
             return pipeline_request_from_filters(pending)
         review = bool(
             state.covered_until
@@ -132,14 +138,21 @@ async def prepare_scheduled(
         )
         state.pending_request = planned.as_json()
     if bootstrap:
-        old = await latest_limited_batch(sessions, request.as_json())
-        if old is not None:
+        snapshot = await limited_snapshot(sessions, request.as_json())
+        if snapshot is not None:
+            old = snapshot.id
             async with write_session(sessions) as session:
                 state = await session.scalar(
                     select(CollectionSyncState).where(CollectionSyncState.stream_key == key)
                 )
                 assert state is not None
-                batch = await session.get_one(CollectionBatch, old)
+                batch = await session.get_one(CollectionBatch, old, with_for_update=True)
+                if (
+                    batch.status != "limited"
+                    or batch.last_run_id != snapshot.last_run_id
+                    or batch.updated_at != snapshot.updated_at
+                ):
+                    return None
                 restored = pipeline_request_from_filters(batch.filters)
                 context = {
                     **context,
@@ -150,6 +163,8 @@ async def prepare_scheduled(
                 planned = replace(
                     restored,
                     continuation_batch_id=old,
+                    planned_last_run_id=batch.last_run_id,
+                    planned_batch_update=batch.updated_at,
                     resume_automatically=True,
                     sync_context=context,
                 )

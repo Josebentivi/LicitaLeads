@@ -35,6 +35,7 @@ class FieldChange(UUIDPrimaryKeyMixin, Base):
     __table_args__ = (
         Index("ix_field_changes_parent_time", "parent_type", "parent_id", "observed_at"),
         Index("ix_field_changes_entity", "entity_type", "entity_id"),
+        Index("ix_field_changes_decision_recorded", "decision", "recorded_at"),
     )
 
     entity_type: Mapped[str] = mapped_column(String(60), nullable=False)

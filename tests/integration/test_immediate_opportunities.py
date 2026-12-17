@@ -33,6 +33,7 @@ from app.services.lead_scoring.evaluation import evaluate_lead
 from app.services.opportunity_export import opportunity_csv
 from app.services.opportunity_workspace import (
     OpportunityFilters,
+    agenda_counts,
     legacy_official_response_deadline_ids,
     opportunity_count,
     opportunity_query,
@@ -84,6 +85,9 @@ async def test_open_queue_requires_official_window_and_current_provenance(databa
         session.add(_scope_observation(deadline, event))
         await session.flush()
         assert await session.scalar(opportunity_query(filters, now=cutoff)) is lead
+        approved = await agenda_counts(session, now=cutoff)
+        assert approved.open_responses == approved.due_24h == 1
+        assert approved.actionable == approved.due_72h == 0
         assert (
             await session.scalar(
                 select(Procurement.id).where(procurement_has_open_response_deadline(cutoff))
@@ -95,10 +99,14 @@ async def test_open_queue_requires_official_window_and_current_provenance(databa
             str(lead.id)
         ]
         assert await opportunity_count(session, filters, now=cutoff + timedelta(seconds=1)) == 0
+        expired = await agenda_counts(session, now=cutoff + timedelta(seconds=1))
+        assert expired.open_responses == expired.due_24h == 0
+        assert expired.overdue == 1
 
         lead.lead_status = LeadStatus.REJECTED
         await session.flush()
         assert await opportunity_count(session, filters, now=cutoff) == 0
+        assert (await agenda_counts(session, now=cutoff)).open_responses == 0
         assert (
             await session.scalar(
                 select(Procurement.id).where(procurement_has_open_response_deadline(cutoff))
@@ -111,6 +119,8 @@ async def test_open_queue_requires_official_window_and_current_provenance(databa
         document.is_active = False
         await session.flush()
         assert await opportunity_count(session, filters, now=cutoff) == 0
+        inactive = await agenda_counts(session, now=cutoff)
+        assert inactive.total == inactive.open_responses == inactive.due_24h == 0
         assert (
             await session.scalar(
                 select(Procurement.id).where(procurement_has_open_response_deadline(cutoff))
