@@ -12,14 +12,16 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
+from itertools import batched
 from typing import Any, cast
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, or_, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import load_only
+from sqlalchemy.pool import StaticPool
 
 from app.config import Settings, get_settings
 from app.connectors._common import combine_discoveries
@@ -519,7 +521,7 @@ class IngestionPipeline:
                     await coordinator.attach(connector, force_refresh=request.force_refresh)
                 transport = getattr(connector, "_http", None)
                 if transport is not None:
-                    transport.checkpoint = self._checkpoint
+                    transport.checkpoint = self._http_checkpoint
 
                     async def source_activity(
                         event: ProgressEvent, source: str = connector.name
@@ -1342,15 +1344,16 @@ class IngestionPipeline:
                     if prepared.error is None:
                         progress["ready"] -= 1
                     persisted: dict[str, list[UUID]] = {}
-                    saved_results: dict[int, list[UUID]] = {}
+                    saved_results = await self._persist_source_group(
+                        summary.run_id, list(values.values())
+                    )
+                    reported: set[int] = set()
                     for key, result in values.items():
                         # One final HTTP response can both enrich the header
                         # and confirm the version. It remains one observation.
                         identity = id(result)
-                        if identity not in saved_results:
-                            saved_results[identity] = await self._persist_source_records(
-                                summary.run_id, result
-                            )
+                        if identity not in reported:
+                            reported.add(identity)
                             self._note_detail_result(
                                 summary, connector.name, raw.external_id, key, result
                             )
@@ -1443,15 +1446,18 @@ class IngestionPipeline:
                         f"{connector.name}/{raw.external_id}: {type(exc).__name__}: {exc}"
                     )
                 progress["processed"] += 1
-                await self._report_activity(
-                    ProgressEvent(
-                        stage="details",
-                        source=connector.name,
-                        processed=progress["processed"],
-                        total=progress["total"],
-                        message="Registro examinado",
+                # The write immediately below already persists this activity
+                # and its counters. Don't flush a separate, older snapshot.
+                if recorder := self._execution().progress:
+                    recorder.record(
+                        ProgressEvent(
+                            stage="details",
+                            source=connector.name,
+                            processed=progress["processed"],
+                            total=progress["total"],
+                            message="Registro examinado",
+                        )
                     )
-                )
                 await self._update_progress(summary)
         finally:
             await stream.aclose()
@@ -2379,44 +2385,55 @@ class IngestionPipeline:
         run_id: UUID,
         result: ConnectorResult[Any],
     ) -> list[UUID]:
-        if not result.raw_records:
-            return []
-        complete = result.is_complete
-        pagination = result.pagination.model_dump() if result.pagination else None
-        fingerprints = [retained_response_fingerprint(run_id, raw) for raw in result.raw_records]
-        identifiers: list[UUID] = []
+        saved = await self._persist_source_group(run_id, [result])
+        return saved[id(result)]
+
+    async def _persist_source_group(
+        self, run_id: UUID, results: list[ConnectorResult[Any]]
+    ) -> dict[int, list[UUID]]:
+        """Validate a record's responses together, before its domain transaction.
+
+        The transport still commits each raw snapshot immediately for replay.
+        A final detail can serve two roles and must retain one set of IDs.
+        """
+        unique = {id(result): result for result in results}
+        identifiers: dict[int, list[UUID]] = {key: [] for key in unique}
+        fingerprints = {
+            key: [retained_response_fingerprint(run_id, raw) for raw in result.raw_records]
+            for key, result in unique.items()
+        }
+        requested = {fp for group in fingerprints.values() for fp in group}
+        if not requested:
+            return identifiers
         async with write_session(self.session_factory) as session:
             await self._assert_fence(session)
-            retained = {
-                entity.fingerprint: entity
-                for entity in (
-                    await session.scalars(
-                        select(SourceRecord)
-                        .options(
-                            load_only(
-                                SourceRecord.fingerprint,
-                                SourceRecord.availability,
-                                SourceRecord.diagnostic,
-                                SourceRecord.collection_complete,
-                                SourceRecord.pagination_metadata,
-                            )
-                        )
-                        .where(SourceRecord.fingerprint.in_(fingerprints))
-                    )
-                ).all()
-            }
-            for raw, fingerprint in zip(result.raw_records, fingerprints, strict=True):
-                entity = await self._source_record(
-                    session,
-                    run_id,
-                    raw,
-                    result.availability,
-                    result.diagnostic,
-                    collection_complete=complete,
-                    pagination_metadata=pagination,
-                    retained=retained.get(fingerprint),
+            retained: dict[str | None, SourceRecord] = {}
+            lookup = select(SourceRecord).options(
+                load_only(
+                    SourceRecord.fingerprint,
+                    SourceRecord.availability,
+                    SourceRecord.diagnostic,
+                    SourceRecord.collection_complete,
+                    SourceRecord.pagination_metadata,
                 )
-                identifiers.append(entity.id)
+            )
+            for chunk in batched(requested, 500):
+                rows = await session.scalars(lookup.where(SourceRecord.fingerprint.in_(chunk)))
+                retained.update((row.fingerprint, row) for row in rows)
+            for key, result in unique.items():
+                pagination = result.pagination.model_dump() if result.pagination else None
+                for raw, fingerprint in zip(result.raw_records, fingerprints[key], strict=True):
+                    entity = await self._source_record(
+                        session,
+                        run_id,
+                        raw,
+                        result.availability,
+                        result.diagnostic,
+                        collection_complete=result.is_complete,
+                        pagination_metadata=pagination,
+                        retained=retained.get(fingerprint),
+                    )
+                    identifiers[key].append(entity.id)
         return identifiers
 
     async def _source_record(
@@ -2684,6 +2701,7 @@ class IngestionPipeline:
             "proposal_end_at": raw.proposal_end_at,
             "status": raw.status,
         }
+        observations: dict[str, FieldObservation] = {}
         for field_name, value in observed.items():
             observed_source_id: UUID | None = source_record_id
             if fallback := fallback_observations.get(field_name):
@@ -2698,24 +2716,26 @@ class IngestionPipeline:
                 normalized,
                 status.value,
             )
-            exists = await session.scalar(
-                select(FieldObservation.id).where(FieldObservation.fingerprint == fingerprint)
+            observations[fingerprint] = FieldObservation(
+                entity_type="procurement",
+                entity_id=procurement.id,
+                field_name=field_name,
+                value=normalized,
+                value_status=status,
+                source=raw.source,
+                source_record_id=observed_source_id,
+                confidence=Decimal("1") if value is not None else None,
+                collected_at=datetime.now(UTC),
+                fingerprint=fingerprint,
             )
-            if exists is None:
-                session.add(
-                    FieldObservation(
-                        entity_type="procurement",
-                        entity_id=procurement.id,
-                        field_name=field_name,
-                        value=normalized,
-                        value_status=status,
-                        source=raw.source,
-                        source_record_id=observed_source_id,
-                        confidence=Decimal("1") if value is not None else None,
-                        collected_at=datetime.now(UTC),
-                        fingerprint=fingerprint,
-                    )
+        existing = set(
+            await session.scalars(
+                select(FieldObservation.fingerprint).where(
+                    FieldObservation.fingerprint.in_(list(observations))
                 )
+            )
+        )
+        session.add_all(row for key, row in observations.items() if key not in existing)
 
     async def _upsert_items(
         self,
@@ -3104,6 +3124,43 @@ class IngestionPipeline:
     async def _checkpoint(self) -> None:
         async with write_session(self.session_factory) as session:
             await self._assert_fence(session)
+
+    async def _http_checkpoint(self) -> None:
+        """Read one committed WAL snapshot per attempt without queuing for a writer.
+
+        This only authorizes network I/O. Snapshots and domain writes still fence
+        ownership again in their write transaction. Keep the original path for
+        shared in-memory connections and other backends.
+        """
+        bind = getattr(self.session_factory, "kw", {}).get("bind")
+        if (
+            not isinstance(bind, AsyncEngine)
+            or bind.dialect.name != "sqlite"
+            or isinstance(bind.pool, StaticPool)
+        ):
+            await self._checkpoint()
+            return
+        execution = self._execution()
+        run_id = execution.run_id
+        if run_id is None:
+            return
+        if execution.lease_lost or not execution.generations:
+            raise PipelineCancelled("lease perdida")
+        async with self.session_factory() as session:
+            rows = await session.execute(
+                select(JobLease.name, JobLease.version, JobLease.expires_at)
+                .join(CrawlRun, CrawlRun.id == run_id)
+                .where(
+                    JobLease.name.in_(list(execution.generations)),
+                    JobLease.owner_id == f"pipeline:{run_id}",
+                    CrawlRun.status.in_([CrawlRunStatus.PENDING, CrawlRunStatus.RUNNING]),
+                    CrawlRun.cancel_requested.is_(False),
+                )
+            )
+        now = datetime.now(UTC)
+        owned = {name: version for name, version, expiry in rows if expiry > now}
+        if execution.lease_lost or owned != execution.generations:
+            raise PipelineCancelled("coleta encerrada ou lease perdida")
 
     async def _heartbeat_leases(self, names: list[str], owner: str) -> None:
         while True:

@@ -146,6 +146,23 @@ Também existem `POST /api/crawls/{id}/continue` (202, 404 ou 409) e
 `python -m app.cli continue-crawl ID`. Uma segunda continuação concorrente é
 recusada. O ponto de confirmação avança na transação que grava o registro.
 
+Quando o computador volta da suspensão com a API aberta, o LicitaLead acompanha
+as coletas manuais iniciadas pelo painel, inclusive com o agendador pausado.
+Se a tarefa antiga encerrar com a autorização vencida durante a suspensão,
+o sistema confere o último lote, o vínculo da etapa e as autorizações antes de
+reservar outra execução. A retomada automática cobre contratações, atas e contratos
+com lote salvo. Ela conserva as etapas já encerradas da coleta geral, inclusive
+eventuais falhas parciais. O histórico da execução interrompida indica a sucessora
+em `cursor.resumed_by`. Cancelamentos, falhas já encerradas e desligamentos do
+aplicativo exigem intervenção. Para uma coleta geral interrompida na etapa de
+contratações pelo encerramento do aplicativo, use `POST /api/crawls/{id}/continue`
+com o ID da coleta geral.
+
+O PNCP consulta resultados de até quatro itens independentes em paralelo,
+respeitando o limite global de conexões e o intervalo entre requisições.
+A paginação de cada item continua em sequência e os resultados são reunidos
+na ordem dos itens de origem.
+
 Em licitações e contratos com limite por fonte, a leitura da fila traz no máximo
 o limite mais uma linha para verificar se há trabalho seguinte. As respostas
 de origem são lidas em grupos de até 500 identificadores. A repetição local

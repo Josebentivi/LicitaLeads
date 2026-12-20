@@ -31,6 +31,7 @@ from app.models import (
 from app.repositories.crawls import JobLeaseRepository
 from app.services.collection_periods import use_calendar_slices
 from app.services.identifiers import is_valid_cnpj
+from app.services.ingestion.collection_batches import stream_key
 from app.services.ingestion.continuation import (
     ContinuationBusy,
     create_continuation,
@@ -91,6 +92,22 @@ class CollectionScope:
     procurements_only: bool = False
     federal_scope: FederalScope = "acompanhadas"
 
+    @classmethod
+    def from_mapping(cls, filters: dict[str, Any]) -> CollectionScope:
+        """Restore the original dates and search terms, including federal scope."""
+        return cls(
+            uf=filters["uf"],
+            start_date=date.fromisoformat(filters["start_date"]),
+            end_date=date.fromisoformat(filters["end_date"]),
+            force_refresh=filters.get("force_refresh", False),
+            modalities=tuple(filters.get("modalities", ())),
+            object_scope=ObjectScope.from_mapping(filters["object_scope"])
+            if filters.get("object_scope")
+            else None,
+            procurements_only=filters.get("procurements_only", False),
+            federal_scope=filters.get("federal_scope", "acompanhadas"),
+        )
+
     def as_json(self) -> dict[str, Any]:
         return {
             "connector": COMPLETE_COLLECTION_MODE,
@@ -110,6 +127,9 @@ class CollectionScope:
 class CollectionTicket:
     run_id: UUID
     generation: int | None
+    procurement_run_id: UUID | None = None
+    registry_run_id: UUID | None = None
+    retained_stages: tuple[tuple[str, str], ...] = ()
 
     @property
     def owner(self) -> str:
@@ -196,18 +216,167 @@ class CompleteCollection:
             )
             return CollectionTicket(ticket.run_id, lease.version)
 
+    async def resume_interrupted(
+        self,
+        db: AsyncSession,
+        parent_id: UUID,
+        child_id: UUID,
+        *,
+        allow_shutdown: bool = False,
+    ) -> tuple[CollectionTicket, CollectionScope]:
+        """Reserve a new manual collection and its saved child in the caller's transaction.
+
+        The caller establishes the interruption and reconciles the old workers first.
+        A normal cancellation must never lead to an automatic restart.
+        """
+        leases = JobLeaseRepository(db)
+        await leases.assert_writes_allowed(now=datetime.now(UTC))
+        await db.flush()
+        parent = await db.get(CrawlRun, parent_id, with_for_update=True, populate_existing=True)
+        child = await db.get(CrawlRun, child_id, with_for_update=True, populate_existing=True)
+        if (
+            parent is None
+            or parent.connector != COMPLETE_COLLECTION_MODE
+            or parent.filters.get("mode") != COMPLETE_COLLECTION_MODE
+            or parent.filters.get("contracts_only")
+            or (parent.cursor or {}).get("resumed_by")
+            or child is None
+            or child.connector != "all"
+            or child.filters.get("mode") not in {"procurements", "price_registries", "contracts"}
+            or child.filters.get("parent_run_id") != str(parent.id)
+            or child.batch_id is None
+        ):
+            raise ContinuationBusy("A coleta não possui uma etapa compatível para retomar")
+        batch = await db.get(
+            CollectionBatch, child.batch_id, with_for_update=True, populate_existing=True
+        )
+        if batch is None or batch.last_run_id != child.id:
+            raise ContinuationBusy("O lote está ausente ou já foi retomado")
+        cursor = parent.cursor or {}
+        interrupted = (
+            parent.status == child.status == CrawlRunStatus.FAILED
+            and not parent.cancel_requested
+            and not child.cancel_requested
+            and batch.status == "failed"
+        )
+        shutdown = (
+            allow_shutdown
+            and parent.status == child.status == CrawlRunStatus.CANCELLED
+            and cursor.get("shutdown_id")
+            and cursor["shutdown_id"] == (child.cursor or {}).get("shutdown_id")
+            and batch.status == "suspended"
+        )
+        if not (interrupted or shutdown):
+            raise ContinuationBusy("A coleta não está interrompida para retomada")
+        mode = child.filters["mode"]
+        shared = ["uf", "start_date", "end_date"]
+        if mode == "procurements":
+            shared.append("object_scope")
+        if (
+            batch.stream_key != stream_key(batch.filters)
+            or batch.stream_key != stream_key(child.filters)
+            or any(batch.filters.get(key) != parent.filters.get(key) for key in shared)
+        ):
+            raise ContinuationBusy("O lote diverge da coleta original")
+        try:
+            scope = CollectionScope.from_mapping(parent.filters)
+            stages = [dict(step) for step in cursor.get("complete_stages", [])]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ContinuationBusy("Filtros ou etapas da coleta original inválidos") from exc
+        expected = [
+            key
+            for key, _ in COLLECTION_STAGES
+            if key == "procurements" or not scope.procurements_only
+        ]
+        if mode not in expected or [step.get("key") for step in stages] != expected:
+            raise ContinuationBusy("Plano de coleta incompatível com a etapa interrompida")
+        target = stages[expected.index(mode)]
+        if target.get("status") != parent.status.value:
+            raise ContinuationBusy("A etapa não foi interrompida com esta coleta")
+        retained = []
+        for step in stages:
+            if step is target:
+                continue
+            if step.get("status") in {"pending", "not_started"}:
+                step["status"] = "pending"
+            elif (
+                step["key"] == "municipal"
+                and step.get("status") in {"failed", "cancelled"}
+                and not step.get("finished_at")
+            ):
+                # An old coordinator did not record municipal child IDs until
+                # the end of this parallel step. Never guess from timestamps.
+                step.update(
+                    status="failed", note="Etapa interrompida. Confira os portais municipais."
+                )
+                retained.append(("municipal", "failed"))
+            elif step.get("status") in {"completed", "partial", "failed", "skipped"}:
+                retained.append((step["key"], step["status"]))
+            else:
+                raise ContinuationBusy("Outra etapa da coleta ainda está em andamento")
+
+        now = datetime.now(UTC)
+        ticket = CollectionTicket(uuid4(), None)
+        async with db.begin_nested():
+            if not await leases.acquire(
+                name=COMPLETE_COLLECTION_LEASE,
+                owner_id=ticket.owner,
+                now=now,
+                expires_at=now + timedelta(hours=2),
+            ):
+                raise ContinuationBusy("Já há outra coleta geral em andamento")
+            lease = await db.get_one(JobLease, COMPLETE_COLLECTION_LEASE, populate_existing=True)
+            ticket = replace(ticket, generation=lease.version, retained_stages=tuple(retained))
+            target.update(status="pending", note="")
+            target.pop("started_at", None)
+            target.pop("finished_at", None)
+            if mode == "contracts":
+                # _contracts will continue unfinished agencies from this frozen
+                # plan, including individual continuations submitted since then.
+                agency = child.filters.get("agency_cnpj")
+                if (
+                    not target.get("request")
+                    or agency not in target.get("agencies", [])
+                    or target.get("agency_runs", {}).get(agency) != str(child.id)
+                    or target.get("resumed_by")
+                ):
+                    raise ContinuationBusy("Órgão incompatível com o plano de contratos")
+                await planned_children(db, target)
+                save_step(parent, resumed_by=str(ticket.run_id))
+            else:
+                successor, filters = await create_continuation(db, child.id, require_latest=True)
+                successor.filters = {**filters, "parent_run_id": str(ticket.run_id)}
+                target.update(run_ids=[str(successor.id)], batch_id=str(batch.id))
+                if mode == "procurements":
+                    ticket = replace(ticket, procurement_run_id=successor.id)
+                else:
+                    ticket = replace(ticket, registry_run_id=successor.id)
+            db.add(
+                CrawlRun(
+                    id=ticket.run_id,
+                    connector=COMPLETE_COLLECTION_MODE,
+                    status=CrawlRunStatus.PENDING,
+                    filters={**parent.filters, "retry_of_run_id": str(parent.id)},
+                    cursor={
+                        "progress": {"stage": "queued", "updated_at": now.isoformat()},
+                        "complete_stages": stages,
+                    },
+                )
+            )
+            parent.cursor = {**(parent.cursor or {}), "resumed_by": str(ticket.run_id)}
+            return ticket, scope
+
     @asynccontextmanager
     async def _locked(
         self, ticket: CollectionTicket, *, finishing: bool = False
     ) -> AsyncIterator[tuple[AsyncSession, CrawlRun]]:
         assert ticket.generation is not None
-        now = datetime.now(UTC)
         async with write_session(self.sessions) as db:
             if not await JobLeaseRepository(db).fence(
                 name=COMPLETE_COLLECTION_LEASE,
                 owner_id=ticket.owner,
                 generation=ticket.generation,
-                now=now,
+                now=datetime.now(UTC),
             ):
                 raise _CollectionStopped("Autorização de execução perdida")
             run = await db.get(CrawlRun, ticket.run_id)
@@ -283,6 +452,11 @@ class CompleteCollection:
                 run.cursor = cursor
                 run.status = status
                 run.finished_at = now
+                reserved_id = ticket.procurement_run_id or ticket.registry_run_id
+                if reserved_id is not None:
+                    reserved = await db.get(CrawlRun, reserved_id)
+                    if reserved is not None and reserved.status is CrawlRunStatus.PENDING:
+                        await finalize_cancelled_run(db, reserved, now=now)
                 if status is CrawlRunStatus.CANCELLED:
                     run.cancel_requested = True
                     # The procurement child may already have queued analyses before cancellation.
@@ -320,11 +494,14 @@ class CompleteCollection:
             "federal": self._federal,
             "tce_ma": self._tce,
         }
-        results: list[str] = []
+        retained = dict(ticket.retained_stages)
+        results: list[str] = list(retained.values())
         status = CrawlRunStatus.FAILED
 
         async def chain(keys: tuple[str, ...]) -> None:
             for key in keys:
+                if key in retained:
+                    continue
                 await self._stage(ticket, key, StepResult("running"))
                 try:
                     outcome = await stages[key](ticket, scope)
@@ -417,18 +594,32 @@ class CompleteCollection:
         child_id: UUID | None = None
         try:
             async with self._locked(ticket) as (db, parent):
+                reserved_id = {
+                    "procurements": ticket.procurement_run_id,
+                    "price_registries": ticket.registry_run_id,
+                }.get(request.mode)
                 if resume_from is not None:
                     child, filters = await create_continuation(db, resume_from, require_latest=True)
                     child_id = child.id
                     request = pipeline_request_from_filters(filters)
+                elif reserved_id is not None:
+                    child = await db.get_one(CrawlRun, reserved_id)
+                    if (
+                        child.status is not CrawlRunStatus.PENDING
+                        or child.cancel_requested
+                        or child.filters.get("parent_run_id") != str(ticket.run_id)
+                    ):
+                        raise _CollectionStopped("Continuação da etapa encerrada")
+                    child_id = child.id
+                    request = pipeline_request_from_filters(child.filters)
                 request = replace(request, parent_run_id=ticket.run_id)
+                if child_id is not None:
+                    child.filters = request.as_json()
                 if request.mode == "contracts" and request.agency_cnpj:
                     if child_id is None:
                         child = self.pipeline.pending_run(request)
                         db.add(child)
                         child_id = child.id
-                    else:
-                        child.filters = request.as_json()
                     link_contract_child(parent, request.agency_cnpj, child_id)
             summary = (
                 await self.pipeline.run(request, run_id=child_id)
@@ -470,7 +661,11 @@ class CompleteCollection:
 
     async def _registries(self, ticket: CollectionTicket, scope: CollectionScope) -> StepResult:
         async with self.sessions() as db:
-            scopes = tuple(await known_price_registry_scopes(db, scope.uf))
+            if ticket.registry_run_id is not None:
+                child = await db.get_one(CrawlRun, ticket.registry_run_id)
+                scopes = pipeline_request_from_filters(child.filters).price_registry_scopes
+            else:
+                scopes = tuple(await known_price_registry_scopes(db, scope.uf))
         if not scopes:
             return StepResult("skipped", "Nenhuma unidade conhecida nesta UF")
         request = self._request(

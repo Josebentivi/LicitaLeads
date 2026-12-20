@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import suppress
 from datetime import UTC, datetime
 from uuid import UUID
@@ -14,9 +15,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.serialization import model_dict
 from app.config import get_settings
+from app.database import async_session_factory
 from app.dependencies import get_db
 from app.models import CrawlRun, CrawlRunStatus, JobLease
 from app.repositories.crawls import JobLeaseRepository
+from app.runtime_control import shutdown_requested
 from app.schemas import CrawlRunRequest
 from app.services.collection_periods import (
     normalize_discovery_kind,
@@ -44,11 +47,18 @@ from app.services.ingestion.federal_payments import (
 )
 from app.services.ingestion.municipal_payments import cancel_municipal_task
 from app.services.ingestion.recovery import finalize_cancelled_run
+from app.services.ingestion.sleep_recovery import (
+    observed_sleep,
+    procurement_child,
+    reserve_after_sleep,
+)
 from app.services.llm.queue import cancel_for_run, queue_status, queue_statuses, retry_for_run
 from app.services.procurement_search import ObjectScope
 
 router = APIRouter(prefix="/crawls", tags=["crawls"])
 _running_tasks: dict[UUID, asyncio.Task[None]] = {}
+_sleep_monitors: set[asyncio.Task[None]] = set()
+_log = logging.getLogger(__name__)
 
 
 def pipeline_request(value: CrawlRunRequest) -> PipelineRequest:
@@ -91,17 +101,38 @@ async def _execute(run_id: UUID, request: PipelineRequest) -> None:
     await IngestionPipeline().run(request, run_id=run_id)
 
 
+async def _recover_on_wake(run_id: UUID, worker: asyncio.Task[None]) -> None:
+    try:
+        before = await observed_sleep(worker)
+        if before is None or shutdown_requested():
+            return
+        plan = await reserve_after_sleep(async_session_factory, run_id, before)
+        if plan is None or shutdown_requested():
+            return
+        ticket, scope = plan
+        if isinstance(ticket, CollectionTicket) and isinstance(scope, CollectionScope):
+            launch_complete_collection(CompleteCollection(), ticket, scope)
+        elif isinstance(ticket, UUID) and isinstance(scope, dict):
+            launch_continuation(ticket, scope)
+        _log.info("Retomada automática após suspensão da coleta %s", run_id)
+    except ContinuationBusy:
+        _log.info("Retomada indisponível para a coleta %s", run_id)
+    except Exception as exc:
+        _log.error("Erro ao retomar a coleta %s (%s)", run_id, type(exc).__name__)
+
+
+def _track_crawl(run_id: UUID, task: asyncio.Task[None]) -> None:
+    """Observe sleep only for a locally launched job, even with scheduler paused."""
+    _running_tasks[run_id] = task
+    task.add_done_callback(lambda _task: _running_tasks.pop(run_id, None))
+    monitor = asyncio.create_task(_recover_on_wake(run_id, task), name=f"wake:{run_id}")
+    _sleep_monitors.add(monitor)
+    monitor.add_done_callback(_sleep_monitors.discard)
+
+
 def launch_crawl(run_id: UUID, request: PipelineRequest) -> None:
     """Schedule work on the server loop while retaining a strong task reference."""
-
-    task = asyncio.create_task(_execute(run_id, request), name=f"crawl:{run_id}")
-    _running_tasks[run_id] = task
-
-    def _discard(finished: asyncio.Task[None], run_id: UUID = run_id) -> None:
-        del finished
-        _running_tasks.pop(run_id, None)
-
-    task.add_done_callback(_discard)
+    _track_crawl(run_id, asyncio.create_task(_execute(run_id, request), name=f"crawl:{run_id}"))
 
 
 def launch_complete_collection(
@@ -110,8 +141,7 @@ def launch_complete_collection(
     if ticket.generation is None:
         return
     task = asyncio.create_task(service.run(ticket, scope), name=f"complete:{ticket.run_id}")
-    _running_tasks[ticket.run_id] = task
-    task.add_done_callback(lambda _task: _running_tasks.pop(ticket.run_id, None))
+    _track_crawl(ticket.run_id, task)
 
 
 def _crawl_lease_names(run: CrawlRun) -> list[str]:
@@ -208,6 +238,10 @@ async def cancel_crawl(run_id: UUID, db: AsyncSession) -> bool:
 async def cancel_all_running_crawls() -> None:
     """Cancel and drain background crawl tasks during application shutdown."""
 
+    monitors = list(_sleep_monitors)
+    for monitor in monitors:
+        monitor.cancel()
+    await asyncio.gather(*monitors, return_exceptions=True)
     tasks = [task for task in _running_tasks.values() if not task.done()]
     for task in tasks:
         task.cancel()
@@ -316,6 +350,32 @@ async def continue_crawl_endpoint(
     run_id: UUID, db: AsyncSession = Depends(get_db)
 ) -> dict[str, object]:
     try:
+        parent = await db.get(CrawlRun, run_id)
+        stages = (parent.cursor or {}).get("complete_stages", []) if parent else []
+        if (
+            parent is not None
+            and parent.connector == COMPLETE_COLLECTION_MODE
+            and any(
+                stage.get("key") == "procurements"
+                and stage.get("status") in {"failed", "cancelled"}
+                for stage in stages
+            )
+            and not any(stage.get("agencies") for stage in stages)
+        ):
+            child = await procurement_child(db, parent)
+            service = CompleteCollection()
+            ticket, scope = await service.resume_interrupted(
+                db, parent.id, child.id, allow_shutdown=True
+            )
+            await db.commit()
+            launch_complete_collection(service, ticket, scope)
+            return {
+                "id": str(ticket.run_id),
+                "status": "pending",
+                "connector": COMPLETE_COLLECTION_MODE,
+                "batch_id": str(child.batch_id),
+                "procurement_run_id": str(ticket.procurement_run_id),
+            }
         run, filters = await create_continuation(db, run_id)
         await db.commit()
     except LookupError as exc:
@@ -339,5 +399,4 @@ async def continue_crawl_endpoint(
 
 def launch_continuation(run_id: UUID, filters: dict[str, object]) -> None:
     task = asyncio.create_task(execute_continuation(run_id, filters), name=f"crawl:{run_id}")
-    _running_tasks[run_id] = task
-    task.add_done_callback(lambda _task: _running_tasks.pop(run_id, None))
+    _track_crawl(run_id, task)

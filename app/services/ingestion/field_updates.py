@@ -12,12 +12,14 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from enum import Enum
+from functools import cache
+from itertools import batched
 from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import Numeric, event, inspect, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app.models import GUID, FieldChange, FieldState, SourceRecord, UTCDateTime
 
@@ -196,8 +198,9 @@ def install_audit(
     return tracker
 
 
-def _provenance(session: Session, tracker: AuditTracker, raw: Any, source_id: UUID | None):
-    source_record = session.get(SourceRecord, source_id) if source_id else None
+def _provenance(
+    tracker: AuditTracker, raw: Any, source_id: UUID | None, source_record: SourceRecord | None
+):
     source = str(
         getattr(raw, "source", None)
         or (source_record.source if source_record else getattr(tracker.raw, "source", "unknown"))
@@ -218,16 +221,18 @@ def _provenance(session: Session, tracker: AuditTracker, raw: Any, source_id: UU
     return source, source_id, utc(source_at) if source_at else None, origin, observed_at
 
 
-def _before_flush(session: Session, _flush_context: Any, _instances: Any) -> None:
-    tracker: AuditTracker = session.info["field_update_tracker"]
+def _audit_rows(session: Session, tracker: AuditTracker) -> list[tuple[Any, str, str, str, UUID]]:
+    """Lock existing entities before reading their field states, in bounded groups."""
+    rows = []
+    groups: dict[tuple[str, type[Any]], list[Any]] = {}
     for entity in list(session.new) + list(session.dirty):
         table = getattr(entity, "__tablename__", "")
         if table not in ROOTS and table not in CHILDREN:
             continue
-        if entity.id is None:
+        generated_id = entity.id is None
+        if generated_id:
             entity.id = uuid4()
-        root = table in ROOTS
-        if root:
+        if table in ROOTS:
             entity_type = parent_type = ROOTS[table]
             parent_id = entity.id
         else:
@@ -235,27 +240,66 @@ def _before_flush(session: Session, _flush_context: Any, _instances: Any) -> Non
             parent_id = getattr(entity, parent_field)
         if parent_id is None:
             continue
-        raw = tracker.registered.get(id(entity), tracker.raw if root else None)
-        source_id = getattr(entity, "source_record_id", None) or tracker.source_record_id
-        provenance = _provenance(session, tracker, raw, source_id)
-        _, _, source_at, _, _ = provenance
+        rows.append((entity, table, entity_type, parent_type, parent_id))
         key = (entity_type, entity.id)
-        inspection = inspect(entity)
         if key not in tracker.states:
-            # Serialize competing writers before loading the winning field state.
-            if inspection.persistent:
+            tracker.states[key] = {}
+            # Only a UUID just generated here is known to have no earlier history.
+            if not generated_id:
+                groups.setdefault((entity_type, type(entity)), []).append(entity)
+
+    for (entity_type, model), entities in groups.items():
+        for group in batched(entities, 500):
+            persistent = [row.id for row in group if inspect(row).persistent]
+            if persistent:
                 session.execute(
-                    select(type(entity).id).where(type(entity).id == entity.id).with_for_update()
-                )
-            tracker.states[key] = {
-                item.field_name: item
-                for item in session.scalars(
-                    select(FieldState)
-                    .where(FieldState.entity_type == entity_type, FieldState.entity_id == entity.id)
+                    select(model.id)
+                    .where(model.id.in_(persistent))
+                    .order_by(model.id)
                     .with_for_update()
                 )
+            # GUID binds accept strings as well as UUIDs, but reads always return UUIDs.
+            by_id = {
+                (row.id if isinstance(row.id, UUID) else UUID(str(row.id))): tracker.states[
+                    entity_type, row.id
+                ]
+                for row in group
             }
-        states = tracker.states[key]
+            for state in session.scalars(
+                select(FieldState)
+                .where(FieldState.entity_type == entity_type, FieldState.entity_id.in_(list(by_id)))
+                .with_for_update()
+            ):
+                by_id[state.entity_id][state.field_name] = state
+    return rows
+
+
+def _before_flush(session: Session, _flush_context: Any, _instances: Any) -> None:
+    tracker: AuditTracker = session.info["field_update_tracker"]
+
+    # Many items share one source page. Keep just the audit metadata alive for
+    # this flush, including field-specific evidence and explicit clear checks.
+    @cache
+    def page(source_id: UUID | None) -> SourceRecord | None:
+        if source_id is None:
+            return None
+        return session.get(
+            SourceRecord,
+            source_id,
+            options=[
+                load_only(
+                    SourceRecord.source, SourceRecord.collected_at, SourceRecord.collection_complete
+                )
+            ],
+        )
+
+    for entity, table, entity_type, parent_type, parent_id in _audit_rows(session, tracker):
+        raw = tracker.registered.get(id(entity), tracker.raw if table in ROOTS else None)
+        source_id = getattr(entity, "source_record_id", None) or tracker.source_record_id
+        provenance = _provenance(tracker, raw, source_id, page(source_id))
+        _, _, source_at, _, _ = provenance
+        inspection = inspect(entity)
+        states = tracker.states[entity_type, entity.id]
         clock_history = (
             inspection.attrs["last_source_update_at"].history if table == "procurements" else None
         )
@@ -279,7 +323,7 @@ def _before_flush(session: Session, _flush_context: Any, _instances: Any) -> Non
             if field_proof := tracker.field_sources.get((id(entity), name)):
                 field_raw, field_source_id = field_proof
                 source, source_id, source_at, origin, observed_at = _provenance(
-                    session, tracker, field_raw, field_source_id
+                    tracker, field_raw, field_source_id, page(field_source_id)
                 )
             else:
                 source, source_id, source_at, origin, observed_at = provenance
@@ -360,7 +404,7 @@ def _before_flush(session: Session, _flush_context: Any, _instances: Any) -> Non
                 continue
             explicit_clear = False
             if name in getattr(field_raw, "cleared_fields", []):
-                record = session.get(SourceRecord, source_id) if source_id else None
+                record = page(source_id)
                 explicit_clear = tracker.complete or bool(record and record.collection_complete)
             missing = received is None or (isinstance(received, str) and not received.strip())
             if missing and not explicit_clear and name not in DERIVED:

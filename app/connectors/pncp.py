@@ -99,6 +99,14 @@ _HTTP_EXCEPTIONS = (
 )
 _MAX_DETAIL_PAGES = 1000
 
+type _IntegrationPages = tuple[
+    list[dict[str, Any]],
+    list[str],
+    list[RawSourceRecord],
+    PaginationInfo,
+    Exception | None,
+]
+
 
 @dataclass(frozen=True, slots=True)
 class PNCPReference:
@@ -522,6 +530,7 @@ class PNCPConnector:
 
         results: list[RawResult] = []
         errors: list[Exception] = []
+        selected: list[tuple[dict[str, Any], int]] = []
         for item in item_rows:
             if item.get("temResultado") is not True:
                 continue
@@ -530,17 +539,38 @@ class PNCPConnector:
                 item_numbers is not None and item_number not in item_numbers
             ):
                 continue
-            path = (
+            selected.append((item, item_number))
+
+        async def collect(index: int) -> _IntegrationPages:
+            number = selected[index][1]
+            return await self._collect_integration(
                 f"orgaos/{reference.cnpj}/compras/{reference.year}/{reference.sequence}"
-                f"/itens/{item_number}/resultados"
+                f"/itens/{number}/resultados"
             )
+
+        # Items are independent, including their pagination and replay frontiers.
+        # All requests still pass through the same HTTP rate and capacity limits.
+        stream = bounded_map(
+            range(len(selected)),
+            collect,
+            capacity=min(4, int(setting(self.settings, "http_max_concurrency", 4))),
+        )
+        responses: dict[int, _IntegrationPages] = {}
+        try:
+            async for index, pages in stream:
+                responses[index] = pages
+        finally:
+            await stream.aclose()
+
+        # Preserve the official item order even if responses finish out of order.
+        for index, (item, item_number) in enumerate(selected):
             (
                 result_rows,
                 result_refs,
                 result_records,
                 pagination,
                 result_error,
-            ) = await self._collect_integration(path)
+            ) = responses.pop(index)
             records.extend(result_records)
             if result_error is not None:
                 errors.append(result_error)
@@ -1429,15 +1459,7 @@ class PNCPConnector:
             cancellation_reason=cancellation_reason,
         )
 
-    async def _collect_integration(
-        self, path: str
-    ) -> tuple[
-        list[dict[str, Any]],
-        list[str],
-        list[RawSourceRecord],
-        PaginationInfo,
-        Exception | None,
-    ]:
+    async def _collect_integration(self, path: str) -> _IntegrationPages:
         endpoint = join_url(self.integration_base_url, path)
         page_size = 50
         page = 1
