@@ -137,6 +137,9 @@ def test_review_journey(browser, runtime, width, height):
     from selenium.webdriver.support.ui import Select, WebDriverWait
 
     ids = asyncio.run(_seed_review_queue(runtime.env["DATABASE_URL"]))
+    # Give Edge a local page before switching its startup tab to mobile emulation.
+    # The dashboard must still load for the first time with the requested viewport.
+    browser.get(runtime.url + "/health")
     browser.execute_cdp_cmd(
         "Emulation.setDeviceMetricsOverride",
         {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": width == 390},

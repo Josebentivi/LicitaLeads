@@ -39,6 +39,31 @@ async def select_collection_documents(
             CollectionWorkItem.status.in_(("succeeded", "details_pending", "failed")),
         )
     )
+    # A manual full continuation may drain only its own frozen collection.
+    # Ordinary runs still use the configured budget and reserve for older work.
+    run = await session.get(CrawlRun, run_id)
+    if run and run.batch_id and run.filters.get("drain_pending") is True:
+        ids = list(
+            await session.scalars(
+                eligible.where(Document.procurement_id.in_(purchases))
+                .order_by(None)
+                .order_by(Document.created_at, Document.id)
+            )
+        )
+        return DocumentSelection(
+            ids,
+            set(ids),
+            {
+                "collection_eligible": len(ids),
+                "collection_selected": len(ids),
+                "collection_processed": 0,
+                "collection_deferred": 0,
+                "backlog_eligible": 0,
+                "backlog_selected": 0,
+                "backlog_processed": 0,
+                "backlog_deferred": 0,
+            },
+        )
     candidates = (
         eligible.order_by(None)
         .add_columns(

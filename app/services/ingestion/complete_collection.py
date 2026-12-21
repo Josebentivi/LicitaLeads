@@ -130,6 +130,7 @@ class CollectionTicket:
     procurement_run_id: UUID | None = None
     registry_run_id: UUID | None = None
     retained_stages: tuple[tuple[str, str], ...] = ()
+    tce_only: bool = False
 
     @property
     def owner(self) -> str:
@@ -215,6 +216,63 @@ class CompleteCollection:
                 )
             )
             return CollectionTicket(ticket.run_id, lease.version)
+
+    async def reserve_tce_retry(
+        self, db: AsyncSession, previous_id: UUID
+    ) -> tuple[CollectionTicket, CollectionScope]:
+        """Retry only the incomplete public TCE inventory under the original filters."""
+        now = datetime.now(UTC)
+        leases = JobLeaseRepository(db)
+        await leases.assert_writes_allowed(now=now)
+        previous = await db.get(CrawlRun, previous_id, with_for_update=True)
+        if previous is None:
+            raise LookupError("Coleta não encontrada")
+        steps = (previous.cursor or {}).get("complete_stages", [])
+        stage = next((s for s in steps if s.get("key") == "tce_ma"), None)
+        if (
+            previous.connector != COMPLETE_COLLECTION_MODE
+            or previous.status not in {CrawlRunStatus.PARTIAL, CrawlRunStatus.FAILED}
+            or not stage
+            or stage.get("status") not in {"partial", "failed"}
+            or stage.get("retry_run_id")
+        ):
+            raise ContinuationBusy("Não há etapa pendente do TCE-MA nesta execução")
+        scope = CollectionScope.from_mapping(previous.filters)
+        ticket = CollectionTicket(uuid4(), None, tce_only=True)
+        if not await leases.acquire(
+            name=COMPLETE_COLLECTION_LEASE,
+            owner_id=ticket.owner,
+            now=now,
+            expires_at=now + timedelta(hours=2),
+        ):
+            raise ContinuationBusy("Já há outra coleta geral em andamento")
+        lease = await db.get_one(JobLease, COMPLETE_COLLECTION_LEASE, populate_existing=True)
+        previous.cursor = {
+            **(previous.cursor or {}),
+            "complete_stages": [
+                {**step, "retry_run_id": str(ticket.run_id)} if step is stage else step
+                for step in steps
+            ],
+        }
+        db.add(
+            CrawlRun(
+                id=ticket.run_id,
+                connector=COMPLETE_COLLECTION_MODE,
+                status=CrawlRunStatus.PENDING,
+                filters={**scope.as_json(), "retry_of_run_id": str(previous.id), "tce_only": True},
+                cursor={
+                    "complete_stages": [
+                        {
+                            "key": "tce_ma",
+                            "label": dict(COLLECTION_STAGES)["tce_ma"],
+                            "status": "pending",
+                            "run_ids": [],
+                        }
+                    ]
+                },
+            )
+        )
+        return replace(ticket, generation=lease.version), scope
 
     async def resume_interrupted(
         self,
@@ -515,7 +573,9 @@ class CompleteCollection:
                 results.append(outcome.status)
 
         tasks: tuple[asyncio.Task[None], ...]
-        if contracts_only:
+        if ticket.tce_only:
+            tasks = (asyncio.create_task(chain(("tce_ma",))),)
+        elif contracts_only:
             tasks = (asyncio.create_task(chain(("contracts",))),)
         elif scope.procurements_only:
             tasks = (asyncio.create_task(chain(("procurements",))),)

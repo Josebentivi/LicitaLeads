@@ -38,7 +38,14 @@ def heartbeat_file(settings: Settings | None = None) -> Path:
 def write_scheduler_heartbeat(settings: Settings | None = None) -> None:
     path = heartbeat_file(settings)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(datetime.now(UTC).isoformat(), encoding="utf-8")
+    # Never truncate the last successful signal on a transient sync-drive failure.
+    descriptor, temporary = tempfile.mkstemp(prefix=".heartbeat-", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(datetime.now(UTC).isoformat())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def clear_scheduler_heartbeat(settings: Settings | None = None) -> None:
@@ -48,8 +55,10 @@ def clear_scheduler_heartbeat(settings: Settings | None = None) -> None:
 def scheduler_heartbeat_age(settings: Settings | None = None) -> float | None:
     path = heartbeat_file(settings)
     try:
-        modified = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
-    except OSError:
+        modified = datetime.fromisoformat(path.read_text(encoding="utf-8").strip())
+        if modified.tzinfo is None:
+            return None
+    except (OSError, ValueError):
         return None
     return max((datetime.now(UTC) - modified).total_seconds(), 0.0)
 

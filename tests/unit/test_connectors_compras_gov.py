@@ -450,6 +450,40 @@ async def test_compras_arp_details_use_published_number_and_uasg() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_contract_400_retries_smaller_first_page_once_with_same_scope(persistent):
+    requests = []
+
+    def handler(request):
+        requests.append(dict(request.url.params))
+        if persistent or len(requests) == 1:
+            return httpx.Response(400)
+        return httpx.Response(
+            200,
+            json={"resultado": [], "totalRegistros": 0, "totalPaginas": 0, "paginasRestantes": 0},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as raw:
+        source = ComprasGovConnector(
+            _settings(), http_client=AsyncHTTPClient(_settings(), client=raw)
+        )
+        result = await source.discover_contracts(
+            ProcurementFilters(
+                start_date=date(2026, 11, 18),
+                end_date=date(2026, 12, 17),
+                agency_cnpj="05303144000130",
+                page_size=50,
+            )
+        )
+    assert requests == [requests[0], {**requests[0], "tamanhoPagina": "10"}]
+    assert requests[0]["codigoOrgao"] == "05303144000130"
+    if persistent:
+        assert result.http_error_status == 400 and not result.is_complete
+    else:
+        assert result.availability is DataAvailability.EMPTY
+
+
+@pytest.mark.asyncio
 async def test_compras_contracts_and_items_are_mapped() -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:

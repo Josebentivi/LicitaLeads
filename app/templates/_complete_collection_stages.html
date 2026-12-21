@@ -11,6 +11,13 @@
       {% include "_federal_batch_counts.html" %}
       {% include "_federal_batch_actions.html" %}
     {% elif step.note %}<small>{{ step.note }}</small>{% endif %}
+    {% if step.key == 'tce_ma' and step.retry_run_id %}
+      <small><a href="/crawls?run={{ step.retry_run_id }}">Ver nova tentativa do TCE-MA</a></small>
+    {% elif step.key == 'tce_ma' and status in ['failed', 'partial'] and run.status in ['partial', 'failed'] %}
+      <form method="post" action="/crawls/{{ run.id }}/retry-tce">
+        <button type="submit" class="button secondary">Consultar só o TCE-MA novamente</button>
+      </form>
+    {% endif %}
     {% if status != step.status and status != 'not_started' %}<small>Execução original · {{ labels.get(step.status, step.status) }}</small>{% endif %}
     {% for title, detail, url, action in step.reasons %}
       <small><strong>{{ title }}</strong>{% if detail %} · {{ detail }}{% endif %}{% if url %} · <a href="{{ url }}">{{ action }}</a>{% endif %}</small>

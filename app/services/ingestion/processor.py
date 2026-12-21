@@ -427,6 +427,7 @@ class DocumentProcessingService:
             max_nested_archives=self.settings.archive_max_depth,
             archive_limits=ArchiveLimits(
                 max_members=self.settings.archive_max_members,
+                max_office_parts=self.settings.archive_max_office_parts or None,
                 max_uncompressed_bytes=self.settings.archive_max_bytes,
                 max_compression_ratio=100,
                 max_member_bytes=self.settings.document_max_bytes,

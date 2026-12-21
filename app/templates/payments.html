@@ -53,7 +53,9 @@
 {% include "_municipal_payment_cards.html" %}
 <section class="panel" id="importar-sao-luis">
   <h2>Importar CSV de São Luís</h2>
-  <p>Envie a exportação do portal para conferir os registros antes de gravar.</p>
+  <p>Se o portal bloquear a consulta automática, baixe o CSV do período em
+    <a href="https://www.saoluis.ma.gov.br/portal/contas_publicas/1/69/0/0/0/0/" target="_blank" rel="noopener noreferrer">Despesas da Prefeitura de São Luís</a>.
+    Envie o arquivo para conferir as linhas e as duplicidades antes de gravar.</p>
   <form method="post" action="/pagamentos/sao-luis/previa" enctype="multipart/form-data" class="filters">
     <label>Arquivo CSV <input type="file" name="file" accept=".csv,text/csv" required></label>
     <button type="submit">Revisar CSV de São Luís</button>

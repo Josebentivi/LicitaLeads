@@ -105,6 +105,26 @@ async def continue_run(service, run_id):
     return child_id, await service.run(child_id)
 
 
+async def test_explicit_drain_finishes_remaining_passes_without_restarting_completed_days(database):
+    settings = Settings(_env_file=None, federal_payment_archives_per_pass=1)
+    archives = Archives()
+    archives.days = set(DAYS)
+    service = FederalCoverageService(settings, sessions=database.sessions, archives=archives)
+    async with database.sessions.begin() as db:
+        db.add(company(SUPPLIER))
+    scope = CollectionScope("MA", DAYS[0], DAYS[2], federal_scope="acervo")
+    ticket = await service.enqueue(scope, uuid4())
+    try:
+        assert await service.run(ticket.run_id) == CrawlRunStatus.PARTIAL
+        async with database.sessions.begin() as db:
+            run, filters = await create_continuation(db, ticket.run_id)
+            run.filters = {**filters, "drain_pending": True}
+        assert await service.run(run.id) == CrawlRunStatus.COMPLETED
+        assert sorted(day for day, _ in archives.calls) == list(DAYS)
+    finally:
+        await service.aclose()
+
+
 async def test_federal_archive_replays_saved_blocks_without_another_download(database, monkeypatch):
     settings = Settings(
         _env_file=None, federal_payment_archives_per_pass=1, payment_ingestion_batch_size=1

@@ -11,13 +11,26 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from app.connectors.base import RawSourceRecord
 from app.connectors.http import ConnectorContractError, HTTPJSONResponse, response_validators
+
+_fresh_bundle = ContextVar("fresh_pncp_bundle", default=False)
+
+
+@contextmanager
+def fresh_bundle() -> Iterator[None]:
+    """Prevent a new official version from inheriting pages of the previous one."""
+    token = _fresh_bundle.set(True)
+    try:
+        yield
+    finally:
+        _fresh_bundle.reset(token)
 
 
 def request_key(url: str, params: dict[str, Any], *, operation: bool = False) -> str:
@@ -104,7 +117,7 @@ class ResponseReplay:
         return stopped
 
     async def request_json(self, method: str, url: str, **kwargs: Any) -> HTTPJSONResponse:
-        bypass = bool(kwargs.pop("bypass_replay", False))
+        bypass = bool(kwargs.pop("bypass_replay", False)) or _fresh_bundle.get()
         if method.upper() != "GET":
             return await self.original(method, url, **kwargs)
         params = kwargs.get("params") or {}
@@ -165,7 +178,7 @@ class ResponseReplay:
             )
         prior = (
             await self.conditional_lookup(url, kwargs.get("params") or {})
-            if self.conditional_lookup
+            if self.conditional_lookup and not _fresh_bundle.get()
             else None
         )
         if prior is not None:

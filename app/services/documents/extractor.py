@@ -210,7 +210,7 @@ class DocumentExtractor:
     ) -> DocumentExtraction:
         from docx import Document
 
-        read_safe_zip(content, self.archive_limits, budget=budget)
+        read_safe_zip(content, self.archive_limits, budget=budget, office_root="word/document.xml")
         document = Document(io.BytesIO(content))
         items: list[tuple[str, int | None, str | None, dict]] = []
         for index, paragraph in enumerate(document.paragraphs, start=1):
@@ -228,7 +228,7 @@ class DocumentExtractor:
         from openpyxl import load_workbook  # type: ignore[import-untyped]
         from openpyxl.utils import get_column_letter  # type: ignore[import-untyped]
 
-        read_safe_zip(content, self.archive_limits, budget=budget)
+        read_safe_zip(content, self.archive_limits, budget=budget, office_root="xl/workbook.xml")
         workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
         items: list[tuple[str, int | None, str | None, dict]] = []
         try:

@@ -656,9 +656,21 @@ class ComprasGovConnector:
                     "dataVigenciaInicialMax": end.isoformat(),
                 }
                 try:
-                    response = await window.request(
-                        self._http, endpoint, params, total_pages=total_pages or 0
-                    )
+                    if page == 1:
+                        # Bound the fallback to the first page, before the page window
+                        # has allocated later pages. Keep the agency and period exact.
+                        try:
+                            response = await self._http.request_json("GET", endpoint, params=params)
+                        except ConnectorHTTPError as exc:
+                            if exc.status_code != 400 or page_size <= 10:
+                                raise
+                            page_size = 10
+                            params = {**params, "tamanhoPagina": page_size}
+                            response = await self._http.request_json("GET", endpoint, params=params)
+                    else:
+                        response = await window.request(
+                            self._http, endpoint, params, total_pages=total_pages or 0
+                        )
                 except _HTTP_EXCEPTIONS as exc:
                     errors.append(exc)
                     break

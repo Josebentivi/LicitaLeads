@@ -28,8 +28,13 @@ arquivos fora de `DOCUMENT_STORAGE_PATH` com `403`.
 - profundidade de arquivos aninhados limitada;
 - tamanho declarado conferido após a leitura.
 
-O exemplo permite dois níveis de ZIP, com orçamento cumulativo de membros e
-bytes em toda a árvore. Auxiliares AppleDouble são ignorados somente após as
+O exemplo permite dois níveis de ZIP e soma os bytes descompactados em toda a árvore.
+Cada planilha ou documento Office ocupa uma entrada do ZIP. Em pacotes com
+`[Content_Types].xml`, `_rels/.rels` e o arquivo principal do tipo esperado,
+as partes internas usam um limite cumulativo separado de 512 por documento de origem.
+Defina `ARCHIVE_MAX_OFFICE_PARTS=0` para usar apenas o limite geral. Todas as
+entradas continuam sujeitas aos controles de caminho, tamanho e compressão.
+Auxiliares AppleDouble são ignorados somente após as
 verificações de segurança; documentos reais continuam sujeitos à extração.
 Respostas incompletas ou bloqueadas não autorizam retratação de fatos anteriores.
 

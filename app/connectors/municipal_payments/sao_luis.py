@@ -11,7 +11,7 @@ import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -191,12 +191,13 @@ class SaoLuisCsvConnector:
                 http_status=None,
                 url=url,
             )
-        if response.status_code in {401, 403}:
+        if self._access_restricted(response):
             return self._error(
                 DataAvailability.ACCESS_RESTRICTED,
                 (
                     f"{self.source.name}: acesso automatizado bloqueado "
-                    f"(HTTP {response.status_code}); use a exportacao manual"
+                    f"(HTTP {response.status_code}). Use a exportacao manual de despesas "
+                    f"de {year} em Pagamentos → Importar CSV de São Luís."
                 ),
                 http_status=response.status_code,
                 url=url,
@@ -267,6 +268,38 @@ class SaoLuisCsvConnector:
             )
         if text.lstrip().startswith(("<", "<!")):
             links = self._csv_links(text, url)
+            # The official open-data catalogue may link to the expenses listing
+            # rather than to the individual monthly CSVs. Follow just that link,
+            # never a challenge or a link from a blocked response.
+            listing = self._expense_listing(text, url)
+            if not links and listing:
+                if self.checkpoint is not None:
+                    await self.checkpoint()
+                try:
+                    page = await self._download(listing)
+                except (httpx.TransportError, TimeoutError, SourceDownloadError) as exc:
+                    return self._error(
+                        DataAvailability.TEMPORARY_ERROR,
+                        f"São Luís: falha na página de despesas ({type(exc).__name__})",
+                        http_status=None,
+                        url=listing,
+                    )
+                if self._access_restricted(page):
+                    return self._error(
+                        DataAvailability.ACCESS_RESTRICTED,
+                        f"São Luís: acesso restrito (HTTP {page.status_code}). Use a exportacao manual de {year}.",
+                        http_status=page.status_code,
+                        url=listing,
+                    )
+                if page.is_error:
+                    return self._error(
+                        DataAvailability.TEMPORARY_ERROR,
+                        f"São Luís: página de despesas indisponível (HTTP {page.status_code})",
+                        http_status=page.status_code,
+                        url=listing,
+                    )
+                url, text = str(page.url), self._decode(page.content)
+                links = self._csv_links(text, url)
             if not links:
                 return self._error(
                     DataAvailability.NOT_SUPPORTED,
@@ -312,7 +345,7 @@ class SaoLuisCsvConnector:
                 except (httpx.TransportError, TimeoutError, SourceDownloadError) as exc:
                     notes.append(f"{link}: falha de transporte ({type(exc).__name__})")
                     continue
-                if csv_response.status_code in {401, 403}:
+                if self._access_restricted(csv_response):
                     access_restricted = True
                     notes.append(f"{link}: HTTP {csv_response.status_code}")
                     continue
@@ -698,6 +731,37 @@ class SaoLuisCsvConnector:
         if any(not isinstance(row, dict) for row in payload):
             raise ConnectorContractError(f"{self.source.name}: JSON contains a non-object payment")
         return payload
+
+    @staticmethod
+    def _access_restricted(response: httpx.Response) -> bool:
+        if (
+            response.status_code in {401, 403}
+            or response.headers.get("cf-mitigated") == "challenge"
+        ):
+            return True
+        prefix = response.content[:8192].lstrip().lower()
+        return prefix.startswith(b"<") and any(
+            marker in prefix
+            for marker in (
+                b"cf-chl-",
+                b"/cdn-cgi/challenge-platform/",
+                b"attention required! | cloudflare",
+            )
+        )
+
+    @staticmethod
+    def _expense_listing(html: str, base: str) -> str | None:
+        for href, _ in _HTML_LINK_RE.findall(html):
+            link = urljoin(base, href.strip())
+            parsed = urlsplit(link)
+            if (
+                parsed.scheme == "https"
+                and parsed.netloc == urlsplit(base).netloc
+                and parsed.path.startswith("/portal/contas_publicas/1/69/")
+                and link != base
+            ):
+                return link
+        return None
 
     @staticmethod
     def _links_for_year(links: list[str], year: int) -> list[str]:

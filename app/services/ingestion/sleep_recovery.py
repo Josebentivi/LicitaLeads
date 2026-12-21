@@ -138,5 +138,8 @@ async def reserve_after_sleep(
                 db, root.id, child.id
             )
         successor, filters = await create_continuation(db, child.id, require_latest=True)
+        if child.filters.get("drain_pending") and child.filters.get("mode") == "procurements":
+            filters = {**filters, "drain_pending": True}
+            successor.filters = filters
         root.cursor = {**(root.cursor or {}), "resumed_by": str(successor.id)}
         return successor.id, filters

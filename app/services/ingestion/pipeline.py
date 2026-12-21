@@ -49,6 +49,7 @@ from app.connectors.base import (
 from app.connectors.base import (
     DataAvailability as ConnectorAvailability,
 )
+from app.connectors.continuation import fresh_bundle
 from app.connectors.discovery_budget import DiscoveryBudget
 from app.connectors.http import AsyncHTTPClient
 from app.connectors.progress import ProgressEvent
@@ -195,6 +196,7 @@ class PipelineRequest:
     discovery_kind: str = "publication"
     external_ids: tuple[str, ...] = ()
     document_ids: tuple[str, ...] = ()
+    drain_pending: bool = False
     retry_of_run_id: str | None = None
     continuation_batch_id: UUID | None = None
     # In-memory admission token. Never copy it into persisted filters.
@@ -250,6 +252,7 @@ class PipelineRequest:
                 "discovery_kind": self.discovery_kind,
                 "external_ids": list(self.external_ids),
                 "document_ids": list(self.document_ids),
+                **({"drain_pending": True} if self.drain_pending else {}),
                 "retry_of_run_id": self.retry_of_run_id,
                 "continuation_batch_id": self.continuation_batch_id,
                 "resume_automatically": self.resume_automatically,
@@ -311,6 +314,7 @@ class _PreparedRecord:
     values: dict[str, ConnectorResult[Any]] = field(default_factory=dict)
     error: Exception | None = None
     reused_id: UUID | None = None
+    refreshed: tuple[RawProcurement, UUID] | None = None
     # None means that the item response has not established whether the record matches.
     scope_match: bool | None = True
 
@@ -617,6 +621,8 @@ class IngestionPipeline:
                 await self._update_progress(summary)
 
                 async def selected_documents(identifiers: list[UUID]) -> None:
+                    if request.drain_pending:
+                        documents_entry["batch_size"] = len(identifiers)
                     documents_entry["document_ids"] = [
                         str(identifier) for identifier in identifiers
                     ]
@@ -1257,7 +1263,7 @@ class IngestionPipeline:
         }
         await self._update_progress(summary)
 
-        async def prepare(raw: Any) -> _PreparedRecord:
+        async def prepare_bundle(raw: Any, *, refreshed: bool = False) -> _PreparedRecord:
             if await self._cancellation_requested(summary.run_id):
                 raise PipelineCancelled
             await self._checkpoint()
@@ -1299,7 +1305,7 @@ class IngestionPipeline:
                             )
 
                 # Persist the item response that established a match even if a verified version exists.
-                if not request.force_refresh and scoped_items is None:
+                if not refreshed and not request.force_refresh and scoped_items is None:
                     async with self.session_factory() as session:
                         proof = await find_reusable(
                             session, connector, request.mode, raw, timezone=self.settings.timezone
@@ -1326,6 +1332,53 @@ class IngestionPipeline:
                 return _PreparedRecord(
                     values={"items": scoped_items} if scoped_items else {}, error=exc
                 )
+
+        async def prepare(raw: Any) -> _PreparedRecord:
+            coordinator = self._execution().coordinator
+            verify = getattr(connector, "verify_procurement_version", None)
+            if not (
+                request.continuation_batch_id
+                and request.mode == "procurements"
+                and connector.name == "pncp"
+                and coordinator
+                and coordinator.items.get(row_identity(raw)) in coordinator.retry_items
+                and callable(verify)
+            ):
+                return await prepare_bundle(raw)
+            previous = official_global_time(raw, self.settings.timezone)
+            if previous is None:
+                return await prepare_bundle(raw)
+            try:
+                await self._checkpoint()
+                # Keep the frozen discovery row and its evidence untouched. Use a
+                # separately recorded opening observation for the new version.
+                with fresh_bundle():
+                    header = await verify(raw.external_id)
+                    ids = await self._persist_source_records(summary.run_id, header)
+                    current = header.data
+                    if (
+                        not header.is_complete
+                        or current is None
+                        or current.external_id != raw.external_id
+                    ):
+                        raise ValueError(
+                            header.diagnostic or "Não foi possível revalidar a identidade no PNCP"
+                        )
+                    stamp = official_global_time(current, self.settings.timezone)
+                    if stamp is None or stamp < previous:
+                        raise ValueError("dataAtualizacaoGlobal ausente ou anterior à versão salva")
+                    source_id = self._source_id_for(current, header, ids)
+                    if source_id is None:
+                        raise ValueError("Revalidação do PNCP sem evidência de origem")
+                    if stamp > previous:
+                        prepared = await prepare_bundle(current, refreshed=True)
+                        prepared.refreshed = (current, source_id)
+                        return prepared
+                return await prepare_bundle(raw)
+            except (asyncio.CancelledError, PipelineCancelled):
+                raise
+            except Exception as exc:
+                return _PreparedRecord(error=exc)
 
         stream = bounded_map(records, prepare, capacity=2 * self.settings.http_max_concurrency)
         try:
@@ -1360,7 +1413,11 @@ class IngestionPipeline:
                         persisted[key] = saved_results[identity]
                     if prepared.error is not None:
                         raise prepared.error
-                    raw_source_id = self._source_id_for(raw, discovery, discovery_record_ids)
+                    raw_source_id: UUID | None
+                    if prepared.refreshed:
+                        raw, raw_source_id = prepared.refreshed
+                    else:
+                        raw_source_id = self._source_id_for(raw, discovery, discovery_record_ids)
 
                     async def commit(
                         state: _RecordWork = state,
@@ -1414,6 +1471,13 @@ class IngestionPipeline:
                             self._record_context.reset(token)
 
                     created = await self._execution().writer.submit(commit)
+                    if state.details_failed and prepared.scope_match is True:
+                        # A saved header can still have one or more failed details.
+                        # Count the work item once, matching the durable queue.
+                        summary.records_failed += 1
+                        summary.source_results[connector.name]["records_failed"] = (
+                            summary.records_failed
+                        )
                     if created is None:
                         entry = summary.source_results[connector.name]
                         if prepared.scope_match is None:

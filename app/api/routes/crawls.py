@@ -345,9 +345,24 @@ async def retry_llm(run_id: UUID, db: AsyncSession = Depends(get_db)) -> dict[st
     return {"run_id": str(run_id), "status": "pending", "analyses_selected": count}
 
 
+@router.post("/{run_id}/retry-tce", status_code=202)
+async def retry_tce_endpoint(run_id: UUID, db: AsyncSession = Depends(get_db)) -> dict[str, str]:
+    service = CompleteCollection()
+    try:
+        ticket, scope = await service.reserve_tce_retry(db, run_id)
+        await db.commit()
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except (ContinuationBusy, IntegrityError) as exc:
+        await db.rollback()
+        raise HTTPException(409, "Etapa indisponível para nova tentativa") from exc
+    launch_complete_collection(service, ticket, scope)
+    return {"id": str(ticket.run_id), "status": "pending"}
+
+
 @router.post("/{run_id}/continue", status_code=202)
 async def continue_crawl_endpoint(
-    run_id: UUID, db: AsyncSession = Depends(get_db)
+    run_id: UUID, db: AsyncSession = Depends(get_db), *, drain_pending: bool = False
 ) -> dict[str, object]:
     try:
         parent = await db.get(CrawlRun, run_id)
@@ -376,7 +391,12 @@ async def continue_crawl_endpoint(
                 "batch_id": str(child.batch_id),
                 "procurement_run_id": str(ticket.procurement_run_id),
             }
-        run, filters = await create_continuation(db, run_id)
+        run, filters = await create_continuation(db, run_id, require_latest=drain_pending)
+        if drain_pending:
+            if filters.get("mode") not in {"procurements", "federal_payments"}:
+                raise ContinuationBusy("Este lote não admite processamento integral da fila")
+            filters = {**filters, "drain_pending": True}
+            run.filters = filters
         await db.commit()
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc

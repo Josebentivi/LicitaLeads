@@ -192,7 +192,15 @@ class FederalCoverageService:
         heartbeat = asyncio.create_task(self._heartbeat(run_id, generation, worker))
         terminal: CrawlRunStatus | None = None
         try:
-            await self._pass(run_id, generation)
+            previous = await self._drain_checkpoint(run_id, generation)
+            while True:
+                await self._pass(run_id, generation)
+                if previous is None:
+                    break
+                checkpoint = await self._drain_checkpoint(run_id, generation)
+                if not checkpoint or checkpoint == previous:
+                    break
+                previous = checkpoint
         except _Stopped:
             terminal = CrawlRunStatus.CANCELLED
         except asyncio.CancelledError:
@@ -212,6 +220,23 @@ class FederalCoverageService:
                 await asyncio.shield(finalizer)
                 raise
         return status
+
+    async def _drain_checkpoint(self, run_id: UUID, generation: int) -> dict[UUID, int] | None:
+        """Only explicitly requested continuations may make successive bounded passes."""
+        async with self._fenced(run_id, generation) as (db, run, batch):
+            if not run.filters.get("drain_pending") or run.filters.get(
+                "automatic_federal_continuation"
+            ):
+                return None
+            pending = await db.execute(
+                select(
+                    CollectionWorkItem.id,
+                    CollectionWorkItem.payload["archive_processed"].as_integer(),
+                ).where(
+                    CollectionWorkItem.batch_id == batch.id, CollectionWorkItem.status == "pending"
+                )
+            )
+            return {row[0]: row[1] or 0 for row in pending}
 
     async def _start(self, run_id: UUID) -> int | None:
         now = datetime.now(UTC)

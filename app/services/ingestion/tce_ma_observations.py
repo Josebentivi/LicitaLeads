@@ -87,7 +87,12 @@ async def collect_tce_observations(
     if not procurements:
         return StepResult("skipped", "Nenhum pregão da Prefeitura de São Luís no período")
 
-    http = AsyncHTTPClient(collection.settings, public_only=True)
+    # A portal outage must not hold the entire manual collection for nine attempts.
+    http = AsyncHTTPClient(
+        collection.settings,
+        public_only=True,
+        max_retries=min(2, collection.settings.http_max_retries),
+    )
     source = TCEMAConnector(http)
     try:
         procedures = await source.fetch(SincContrataResource.PROCEDURES, ente_id=ENTE)
@@ -384,10 +389,16 @@ async def collect_tce_observations(
         f" · {conflicting_rows} registros com controle divergente" if conflicting_rows else ""
     )
     review_note = f" · {len(review_ids)} pregões com identidade para revisão" if review_ids else ""
+    diagnostics = [
+        f"{resource.value}: {result.diagnostic}"
+        for resource, result in inventory.items()
+        if result.diagnostic and not result.is_complete
+    ]
+    message = f" · {' · '.join(diagnostics)}" if diagnostics else ""
     return StepResult(
         status,
         f"{len(matches)} de {len(procurements)} pregões vinculados · "
-        f"{sum(map(len, observations.values()))} registros com origem{review_note}{conflicts_note}",
+        f"{sum(map(len, observations.values()))} registros com origem{review_note}{conflicts_note}{message}",
         review_targets=sorted(review_ids),
     )
 

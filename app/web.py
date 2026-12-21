@@ -29,6 +29,7 @@ from app.api.routes.crawls import (
     continue_crawl_endpoint,
     launch_complete_collection,
     launch_crawl,
+    retry_tce_endpoint,
 )
 from app.api.routes.history import EntityType, history_page, relevant_changes
 from app.api.routes.leads import generate_outreach
@@ -1362,6 +1363,17 @@ def _source_views(run: CrawlRun) -> list[SimpleNamespace]:
                 )
         failed_value = stored.get("records_failed")
         records_failed = int(failed_value) if isinstance(failed_value, (int, float)) else 0
+        if source_id == "pncp" and failed_value == 0:
+            # Older runs counted only exceptions. Their own diagnostics identify
+            # version conflicts even after a successful continuation of the batch.
+            records_failed = len(
+                {
+                    message.split(": detail:", 1)[0]
+                    for message in diagnostics
+                    if message.startswith("pncp/")
+                    and ": detail: dataAtualizacaoGlobal ausente ou divergente" in message
+                }
+            )
         duration_value = stored.get("duration_seconds")
         duration = float(duration_value) if isinstance(duration_value, (int, float)) else None
         attempts_value = stored.get("max_attempts_per_request")
@@ -4639,6 +4651,12 @@ async def field_history_fragment(
         "_field_history.html",
         {"entity_type": entity_type, "entity_id": entity_id, "history": history},
     )
+
+
+@router.post("/crawls/{run_id}/retry-tce")
+async def retry_tce_from_web(run_id: UUID, db: AsyncSession = Depends(get_db)) -> RedirectResponse:
+    result = await retry_tce_endpoint(run_id, db)
+    return RedirectResponse(f"/crawls?run={result['id']}", status_code=303)
 
 
 @router.post("/crawls/{run_id}/continue")

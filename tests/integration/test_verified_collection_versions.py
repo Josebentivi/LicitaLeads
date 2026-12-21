@@ -27,6 +27,7 @@ from app.models import (
     VerifiedCollectionVersion,
 )
 from app.repositories.procurements import ProcurementRepository
+from app.services.ingestion.continuation import create_continuation, pipeline_request_from_filters
 from app.services.ingestion.pipeline import IngestionPipeline, PipelineRequest
 from app.services.participation_reconciliation import IntegrityReport
 from app.services.procurement_search import ObjectScope
@@ -96,6 +97,43 @@ def setup(database, *, etags=False, document_pages=None):
         settings, session_factory=database.sessions, connectors={"pncp": connector}
     )
     return state, raw, pipeline
+
+
+@pytest.mark.parametrize("unstable", [False, True])
+async def test_retry_revalidates_changed_version_and_counts_failed_work(database, unstable):
+    state, client, pipeline = setup(database)
+    state["change_during"] = True
+    try:
+        first = await pipeline.run(PipelineRequest(connector="pncp", process_documents=False))
+        assert first.records_failed == first.source_results["pncp"]["records_failed"] == 1
+        async with database.sessions() as db, db.begin():
+            work = await db.scalar(
+                select(CollectionWorkItem).where(CollectionWorkItem.kind == "record")
+            )
+            assert work.status == "failed"
+            identity = (work.id, work.source_record_id, work.payload)
+            successor, filters = await create_continuation(db, first.run_id)
+        state["row"]["dataAtualizacaoGlobal"] = "2026-10-28T12:00:00"
+        state["change_during"] = unstable
+        state["item"] = "Nova versão"
+        state["requests"].clear()
+        second = await pipeline.run(pipeline_request_from_filters(filters), run_id=successor.id)
+        paths = [r.url.path for r in state["requests"]]
+        assert paths[0] == paths[-1] and paths[0].endswith("/compras/2026/1")
+        assert any(p.endswith("/itens") for p in paths)
+        assert not any("/contratacoes/" in p for p in paths)
+        async with database.sessions() as db:
+            work = await db.get_one(CollectionWorkItem, identity[0])
+            assert (work.id, work.source_record_id, work.payload) == identity
+            assert work.status == ("failed" if unstable else "succeeded")
+            assert second.records_failed == int(unstable)
+            proof = await db.scalar(select(VerifiedCollectionVersion))
+            assert (proof is None) == unstable
+            assert (await db.scalar(select(ProcurementItem.description))) == (
+                None if unstable else "Nova versão"
+            )
+    finally:
+        await client.aclose()
 
 
 async def test_same_official_version_avoids_details_and_force_refresh_fetches_again(database):

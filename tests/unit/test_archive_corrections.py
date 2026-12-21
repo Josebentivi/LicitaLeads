@@ -109,6 +109,31 @@ def test_compression_and_per_member_limits_are_not_relaxed_for_sidecars():
         )
 
 
+def test_office_part_budget_is_shared_and_does_not_expand_ordinary_archives():
+    out = io.BytesIO()
+    workbook = Workbook()
+    workbook.active.append(["Documento oficial"])
+    workbook.save(out)
+    with ZipFile(out) as archive:
+        count = len(archive.infolist())
+    extractor = DocumentExtractor(
+        archive_limits=ArchiveLimits(max_members=2, max_office_parts=count)
+    )
+    sheet = out.getvalue()
+    assert (
+        "Documento oficial"
+        in extractor.extract(zipped(("folha.xlsx", sheet)), filename="edital.zip").text
+    )
+    for blocked in (
+        zipped(("1.xlsx", sheet), ("2.xlsx", sheet)),
+        zipped(("1.txt", b"1"), ("2.txt", b"2"), ("3.txt", b"3")),
+        zipped(("fake.xlsx", zipped(("1", b"x"), ("2", b"x"), ("3", b"x")))),
+    ):
+        with pytest.raises(UnsafeArchiveError) as error:
+            extractor.extract(blocked, filename="edital.zip")
+        assert error.value.code == "archive_members_limit"
+
+
 @pytest.mark.parametrize("value", [0, 3])
 def test_depth_setting_is_bounded(value):
     from pydantic import ValidationError

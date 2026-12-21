@@ -58,6 +58,7 @@ class Settings(BaseSettings):
     document_max_bytes: int = Field(default=50 * 1024 * 1024, ge=1024)
     archive_max_bytes: int = Field(default=200 * 1024 * 1024, ge=1024)
     archive_max_members: int = Field(default=100, ge=1, le=10_000)
+    archive_max_office_parts: int = Field(default=512, ge=0, le=4096)
     archive_max_depth: int = Field(default=2, ge=1, le=2)
     holiday_calendar_path: Path = Path("./data/holidays.csv")
 

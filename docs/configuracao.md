@@ -143,7 +143,8 @@ segundos, sem ocupar capacidade de rede.
 | `DOCUMENT_PROCESS_CONCURRENCY` | `2` | Processos isolados de extração/OCR simultâneos (inteiro maior ou igual a 1) |
 | `DOCUMENT_MAX_BYTES` | `52428800` (50 MB) | Tamanho máximo por documento |
 | `ARCHIVE_MAX_BYTES` | `209715200` (200 MB) | Orçamento descompactado cumulativo de toda a árvore |
-| `ARCHIVE_MAX_MEMBERS` | `100` | Componentes máximos em toda a árvore, incluindo contêineres Office (1–10.000) |
+| `ARCHIVE_MAX_MEMBERS` | `100` | Máximo de entradas em todos os ZIPs aninhados, incluindo os arquivos DOCX e XLSX (1–10.000) |
+| `ARCHIVE_MAX_OFFICE_PARTS` | `512` | Total de partes internas de DOCX e XLSX em toda a árvore. Zero compartilha o limite geral. O máximo é 4.096 |
 | `ARCHIVE_MAX_DEPTH` | `2` | Níveis de ZIP permitidos: `1` (externo) ou `2` (externo e um interno) |
 | `HOLIDAY_CALENDAR_PATH` | `./data/holidays.csv` | Feriados estaduais/municipais |
 

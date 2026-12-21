@@ -25,6 +25,8 @@ class ArchiveLimits:
     max_uncompressed_bytes: int = 200 * 1024 * 1024
     max_compression_ratio: float = 100.0
     max_member_bytes: int = 50 * 1024 * 1024
+    # Optional, shared by all validated OOXML packages in the same document.
+    max_office_parts: int | None = None
 
 
 @dataclass(slots=True)
@@ -34,9 +36,16 @@ class ArchiveBudget:
     limits: ArchiveLimits
     members: int = 0
     uncompressed_bytes: int = 0
+    office_parts: int = 0
 
-    def reserve(self, info: ZipInfo) -> None:
-        if self.members + 1 > self.limits.max_members:
+    def reserve(self, info: ZipInfo, *, office: bool = False) -> None:
+        parts = self.limits.max_office_parts if office else None
+        exhausted = (
+            self.office_parts >= parts
+            if parts is not None
+            else self.members >= self.limits.max_members
+        )
+        if exhausted:
             raise UnsafeArchiveError(
                 "archive contains too many members",
                 code="archive_members_limit",
@@ -48,7 +57,10 @@ class ArchiveBudget:
                 code="archive_total_size",
                 member_path=info.filename,
             )
-        self.members += 1
+        if parts is not None:
+            self.office_parts += 1
+        else:
+            self.members += 1
         self.uncompressed_bytes += info.file_size
 
 
@@ -105,21 +117,30 @@ def validate_zip_info(info: ZipInfo, limits: ArchiveLimits) -> None:
 
 
 def read_safe_zip(
-    content: bytes, limits: ArchiveLimits | None = None, *, budget: ArchiveBudget | None = None
+    content: bytes,
+    limits: ArchiveLimits | None = None,
+    *,
+    budget: ArchiveBudget | None = None,
+    office_root: str | None = None,
 ) -> list[tuple[str, bytes]]:
     limits = limits or ArchiveLimits()
     budget = budget or ArchiveBudget(limits)
     try:
         with ZipFile(__import__("io").BytesIO(content)) as archive:
             members = [info for info in archive.infolist() if not info.is_dir()]
-            if len(members) > limits.max_members:
+            office = False
+            if office_root in {"xl/workbook.xml", "word/document.xml"} and limits.max_office_parts:
+                names = {info.filename for info in members}
+                office = {office_root, "[Content_Types].xml", "_rels/.rels"}.issubset(names)
+            limit = limits.max_office_parts if office else limits.max_members
+            if limit is None or len(members) > limit:
                 raise UnsafeArchiveError(
                     "archive contains too many members", code="archive_members_limit"
                 )
             result: list[tuple[str, bytes]] = []
             for info in members:
                 validate_zip_info(info, limits)
-                budget.reserve(info)
+                budget.reserve(info, office=office)
                 name = safe_archive_name(info.filename)
                 data = archive.read(info)
                 if len(data) != info.file_size:

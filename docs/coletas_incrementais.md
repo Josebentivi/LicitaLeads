@@ -146,6 +146,28 @@ Também existem `POST /api/crawls/{id}/continue` (202, 404 ou 409) e
 `python -m app.cli continue-crawl ID`. Uma segunda continuação concorrente é
 recusada. O ponto de confirmação avança na transação que grava o registro.
 
+Uma continuação manual de contratações ou pagamentos federais pode usar
+`POST /api/crawls/{id}/continue?drain_pending=true` na execução mais recente do
+lote. Para contratações, a fila inclui todos os documentos elegíveis vinculados
+ao lote, inclusive falhas com prazo de nova tentativa vencido. Para pagamentos
+federais, a execução faz passagens limitadas enquanto há avanço em datas ou
+blocos pendentes. Datas que aguardam publicação conservam seu prazo.
+Essa ação não habilita o agendador nem altera os filtros originais.
+
+Ao tentar novamente um registro do PNCP que falhou, a coleta verifica a
+identidade e a data global. Uma versão posterior passa a ser a referência da
+tentativa, com itens, resultados e anexos consultados novamente. A conferência
+final deve encontrar a mesma versão. A linha original permanece disponível para
+auditoria. Falhas de detalhes contam uma vez por registro, inclusive quando o
+cabeçalho foi salvo.
+
+Para repetir uma etapa incompleta no TCE-MA, use **Consultar só o TCE-MA
+novamente** em Coletas ou `POST /api/crawls/{id}/retry-tce` na coleta geral.
+O histórico mantém o resultado original e o link para a nova execução.
+Em caso de indisponibilidade, o diagnóstico aponta o recurso e o erro.
+Se São Luís restringir o acesso ao portal, a seção **Importar CSV de São Luís**
+em Pagamentos permite revisar a exportação oficial antes da gravação.
+
 Quando o computador volta da suspensão com a API aberta, o LicitaLead acompanha
 as coletas manuais iniciadas pelo painel, inclusive com o agendador pausado.
 Se a tarefa antiga encerrar com a autorização vencida durante a suspensão,

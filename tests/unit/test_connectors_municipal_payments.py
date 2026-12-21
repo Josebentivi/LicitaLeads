@@ -355,6 +355,33 @@ async def test_sao_luis_csv_parses_rows_without_requiring_cnpj() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [True, False])
+async def test_sao_luis_expenses_page_or_challenge(blocked):
+    paths = []
+
+    def handler(request):
+        paths.append(request.url.path)
+        if request.url.path.endswith(".csv"):
+            return httpx.Response(200, text="Data;Credor;Valor\n01/02/2026;Empresa;10,00\n")
+        if len(paths) == 1:
+            return httpx.Response(
+                200, text='<a href="/portal/contas_publicas/1/69/0/">Despesas</a>'
+            )
+        if blocked:
+            return httpx.Response(200, text="<html>Attention Required! | Cloudflare</html>")
+        return httpx.Response(200, text='<a href="/despesas-2026.csv">CSV de despesas</a>')
+
+    settings = _settings(sao_luis_payments_url="https://saoluis.test/dados-abertos")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        source = build_municipal_connector("sao_luis", settings, http_client=client)
+        result = await source.discover_payments(year=2026)
+    assert len(paths) == (2 if blocked else 3)
+    if blocked:
+        assert result.availability is DataAvailability.ACCESS_RESTRICTED
+    else:
+        assert result.data[0].amount == Decimal("10.00")
+
+
 async def test_sao_luis_follows_csv_link_and_reports_blocking() -> None:
     csv_body = "Data;Credor;Valor\n01/02/2026;Empresa;10,00\n"
 

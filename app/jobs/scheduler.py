@@ -34,6 +34,7 @@ from app.services.ingestion.pipeline import PipelineBusy
 from app.services.ingestion.processor import DocumentProcessingService
 from app.services.ingestion.recovery import reconcile_stale_crawls
 from app.services.ingestion.scheduled_collections import run_scheduled_collection
+from app.services.parallel import joined_thread
 from app.services.payment_tracking import tracked_payment_cnpjs
 from app.services.price_registry_scopes import known_price_registry_scopes
 from app.services.procurement_search import ObjectScope
@@ -488,9 +489,22 @@ def build_scheduler() -> AsyncIOScheduler:
 
 
 async def _heartbeat_loop() -> None:
+    retry = False
     while True:
-        write_scheduler_heartbeat()
-        await asyncio.sleep(30)
+        try:
+            await joined_thread(write_scheduler_heartbeat)
+        except OSError as exc:
+            if not retry:
+                logger.warning(
+                    "Falha ao gravar sinal do agendador (%s). Nova tentativa em 5 s.",
+                    type(exc).__name__,
+                )
+            retry = True
+        else:
+            if retry:
+                logger.info("Sinal de atividade do agendador restabelecido")
+            retry = False
+        await asyncio.sleep(5 if retry else 30)
 
 
 async def serve() -> None:
@@ -523,7 +537,8 @@ async def serve() -> None:
         heartbeat.cancel()
         with suppress(asyncio.CancelledError, Exception):
             await heartbeat
-        clear_scheduler_heartbeat()
+        with suppress(OSError):
+            clear_scheduler_heartbeat()
         scheduler.shutdown(wait=False)
 
 

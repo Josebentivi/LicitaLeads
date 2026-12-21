@@ -96,6 +96,7 @@ class CollectionCoordinator:
         self.batch_id: UUID | None = None
         self.replays: dict[str, ResponseReplay] = {}
         self.items: dict[str, UUID] = {}
+        self.retry_items: set[UUID] = set()
         self.saved_page_ids: dict[str, list[UUID]] = {}
         self._paged_sources: set[str] = set()
         self.current_item_id: UUID | None = None
@@ -520,6 +521,8 @@ class CollectionCoordinator:
                 raw = _record_from_work_item(item, model)
                 data.append(raw)
                 self.items[row_identity(raw)] = item.id
+                if item.status == "pending" and item.attempts > 0:
+                    self.retry_items.add(item.id)
                 stored = (
                     stored_by_id.pop(item.source_record_id, None) if item.source_record_id else None
                 )
